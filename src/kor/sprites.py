@@ -3,7 +3,10 @@ alpha, tint, flips, rotation and scaling.
 
 How a batch draws: the canvas is split into 16×16 tiles, one thread per tile lists the sprites touching it (in order),
 then one thread per pixel blends its tile's list back to front. There are no write races, so overlaps and transparency are exact,
-and both launches keep a fixed size however many sprites there are."""
+and both launches keep a fixed size however many sprites there are.
+
+A sheet can also hold what kor.actors needs to light a sprite: where each pixel faces, what glows, how wet or solid it is.
+SpriteBatch doesn't look at that; the extra atlases are made only when asked for (Sheet.surfaces)."""
 
 from __future__ import annotations
 
@@ -13,6 +16,7 @@ import math
 import numpy as np
 import warp as wp
 
+from .gbuffer import to_linear
 from .launch import launch
 from .util import F32
 
@@ -98,32 +102,90 @@ class Region:
     oy: float
 
 
+def _blur(a, r):
+    """Mean over (2r + 1)² pixels, nothing outside the picture."""
+    for ax in (0, 1):
+        c = np.cumsum(np.pad(a, [(r + 1, r) if k == ax else (0, 0) for k in (0, 1)]), axis=ax)
+        n = a.shape[ax]
+        a = (np.take(c, np.arange(2 * r + 1, 2 * r + 1 + n), ax) - np.take(c, np.arange(n), ax)) / (2 * r + 1)
+    return a
+
+
+def auto_normal(rgba, bevel=1.0, detail=0.35):
+    """Normals (h, w, 2) guessed from the drawing: round at the outline (`bevel`), and where it is painted brighter than
+    around it, raised (`detail`). Blurs of several sizes, so that a thin arm is as round as a broad trunk is at its edge."""
+    a = np.asarray(rgba, F32) / 255
+    m = np.pad(a[..., 3], 1)
+    lum = np.pad(a[..., :3] @ np.array([0.3, 0.59, 0.11], F32), 1)
+    n = np.zeros((*m.shape, 2), F32)
+    slope = lambda h: np.stack([np.gradient(h, axis=1), np.gradient(h, axis=0)], -1)
+    for r, w in ((1, 1.0), (2, 1.0), (4, 0.8)):
+        n -= bevel * w * slope(_blur(_blur(m, r), r))
+    near = _blur(m, 1)
+    lum = np.where(m > 0, lum, _blur(lum * m, 1) / np.maximum(near, 1e-3))     # else the outline counts as a dark ditch
+    n -= detail * slope(_blur(lum, 1)) * 2
+    ln = np.linalg.norm(n, axis=-1, keepdims=True)
+    n *= np.tanh(ln * 1.6) * 0.95 / np.maximum(ln, 1e-6)      # never quite edge-on: something of it still faces the viewer
+    return (n * (m[..., None] > 0))[1:-1, 1:-1]
+
+
 class Sheet:
     """Named images packed into one atlas. add() everything, then build() once."""
 
     def __init__(self):
         self.pending = {}
+        self.stuff = {}                                       # name → (normal, glow, glow_strength, gloss, solid)
         self.regions: dict[str, Region] = {}
         self.anims: dict[str, list[Region]] = {}
+        self.anim_names = {}
         self.atlas = None
+        self.version = 0                                      # counts builds, so that others see their regions are old
         self.add("white", np.full((1, 1, 4), 255, np.uint8), (0, 0))
 
-    def add(self, name, rgba, origin=None):
-        """rgba: (h, w, 4) uint8. origin defaults to bottom centre (feet)."""
-        a = np.asarray(rgba)
-        if a.ndim != 3 or a.shape[2] != 4 or a.dtype != np.uint8:
-            raise ValueError(f"sprite {name!r}: expected (h, w, 4) uint8, got {a.shape} {a.dtype}")
+    def add(self, name, rgba, origin=None, normal=None, glow=None, gloss=0.0, solid=None, glow_strength=1.0):
+        """rgba: (h, w, 4) uint8. origin defaults to bottom centre (feet). The rest is for kor.actors:
+        normal: (h, w, 2) float, x right, y down, length ≤ 1, (0, 0) = towards the viewer; or an RGBA8 normal map with green
+        up, as drawing programs save it; or "auto": guessed by auto_normal().
+        glow: the light it gives off, RGBA8; or a bool mask (h, w): these pixels glow in their own colour. × glow_strength.
+        gloss, solid: 0 … 1, a number or (h, w) values: matt … wet or metal; how much light one pixel stops (None: none)."""
         if self.atlas is not None:
             raise RuntimeError("the sheet is already built")
         if name in self.pending:
             raise ValueError(f"sprite {name!r} added twice")
-        self.pending[name] = (a, origin if origin is not None else (a.shape[1] / 2, a.shape[0]))
+        self.replace(name, rgba, origin, normal, glow, gloss, solid, glow_strength)
 
-    def add_anim(self, name, frames, origin=None):
-        """Frames are also available one by one, as 'name/0', 'name/1' …"""
+    def replace(self, name, rgba, origin=None, normal=None, glow=None, gloss=0.0, solid=None, glow_strength=1.0):
+        """add(), but also over an old image and after build(): call build() again to see it (regions move then)."""
+        a = np.asarray(rgba)
+        if a.ndim != 3 or a.shape[2] != 4 or a.dtype != np.uint8:
+            raise ValueError(f"sprite {name!r}: expected (h, w, 4) uint8, got {a.shape} {a.dtype}")
+        h, w = a.shape[:2]
+        if isinstance(normal, str):
+            if normal != "auto":
+                raise ValueError(f"sprite {name!r}: normal is an array or 'auto', not {normal!r}")
+            normal = auto_normal(a)
+        elif normal is not None:
+            n = np.asarray(normal)
+            if n.shape == (h, w, 4) and n.dtype == np.uint8:
+                n = np.clip((n[..., :2].astype(F32) - 128) / 127, -1, 1) * (1, -1) * (n[..., 3:] > 0)
+            if n.shape != (h, w, 2) or n.dtype.kind != "f":
+                raise ValueError(f"sprite {name!r}: normal must be ({h}, {w}, 2) float or ({h}, {w}, 4) uint8")
+            normal = n.astype(F32)
+        if glow is not None:
+            glow = np.asarray(glow)
+            if not (glow.shape == (h, w) and glow.dtype == bool or glow.shape == (h, w, 4) and glow.dtype == np.uint8):
+                raise ValueError(f"sprite {name!r}: glow must be ({h}, {w}, 4) uint8 or a ({h}, {w}) bool mask")
+        for what, v in (("gloss", gloss), ("solid", solid)):
+            if v is not None and np.shape(v) not in ((), (h, w)):
+                raise ValueError(f"sprite {name!r}: {what} must be a number or ({h}, {w}), got {np.shape(v)}")
+        self.pending[name] = (a, origin if origin is not None else (w / 2, h))
+        self.stuff[name] = (normal, glow, glow_strength, gloss, 0.0 if solid is None else solid)
+
+    def add_anim(self, name, frames, origin=None, **stuff):
+        """Frames are also available one by one, as 'name/0', 'name/1' … `stuff` as in add(), the same for every frame."""
         for i, f in enumerate(frames):
-            self.add(f"{name}/{i}", f, origin)
-        self.anims[name] = [f"{name}/{i}" for i in range(len(frames))]
+            self.add(f"{name}/{i}", f, origin, **stuff)
+        self.anims[name] = self.anim_names[name] = [f"{name}/{i}" for i in range(len(frames))]
 
     def pack(self, width=512):
         """Shelf packing, tallest first; returns the (h, w, 4) uint8 atlas and fills `regions`."""
@@ -136,16 +198,44 @@ class Sheet:
             self.regions[name] = Region(x, y, w, h, float(o[0]), float(o[1]))
             x += w
             shelf = max(shelf, h)
-        out = np.zeros((y + shelf, width, 4), np.uint8)
+        self.size = (y + shelf, width)
+        out = np.zeros((*self.size, 4), np.uint8)
         for name, (a, _) in self.pending.items():
             r = self.regions[name]
             out[r.v:r.v + r.h, r.u:r.u + r.w] = a
-        self.anims = {k: [self.regions[f] if isinstance(f, str) else f for f in v] for k, v in self.anims.items()}
+        self.anims = {k: [self.regions[f] for f in v] for k, v in self.anim_names.items()}
         return out
 
     def build(self, dev):
         self.atlas = wp.array(self.pack().astype(F32) / 255, dtype=wp.vec4, device=dev)
+        self.version += 1
+        self._surfaces = None
         return self
+
+    def surfaces(self):
+        """(colour, matter, glow): vec4 atlases in linear light for kor.actors, made on first use. colour: rgb, alpha;
+        matter: normal x, y, gloss, solid; glow: rgb. matter and glow are None when no sprite has any."""
+        if self._surfaces is None:
+            colour = np.zeros((*self.size, 4), F32)
+            matter = glow = None
+            for name, (a, _) in self.pending.items():
+                r = self.regions[name]
+                at = np.s_[r.v:r.v + r.h, r.u:r.u + r.w]
+                rgb = to_linear(a[..., :3] / F32(255))
+                colour[at] = np.dstack([rgb, a[..., 3] / F32(255)])
+                n, g, strength, gloss, solid = self.stuff[name]
+                if n is not None or np.any(gloss) or np.any(solid):
+                    matter = np.zeros_like(colour) if matter is None else matter
+                    matter[at][..., :2] = 0 if n is None else n
+                    matter[at][..., 2] = gloss
+                    matter[at][..., 3] = solid
+                if g is not None:
+                    glow = np.zeros_like(colour) if glow is None else glow
+                    e = rgb * g[..., None] if g.dtype == bool else to_linear(g[..., :3] / F32(255)) * (g[..., 3:] / F32(255))
+                    glow[at][..., :3] = e * strength
+            self._surfaces = tuple(None if x is None else wp.array(x, dtype=wp.vec4, device=self.atlas.device)
+                                   for x in (colour, matter, glow))
+        return self._surfaces
 
     def __getitem__(self, name) -> Region:
         return self.regions[name]
