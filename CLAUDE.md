@@ -36,6 +36,10 @@ base-defence game; keep kor free of app specifics.
   - `sprites.py` `Sheet`, `SpriteBatch`: sprites are binned into 16×16 tiles in submission order, then blended per pixel
     (no write races). At most `PER_TILE` (160) per tile and `capacity` per batch: check `.crowded()`, `.dropped`.
   - `particles.py`, `font.py`, `input.py` (no pyglet import; edges last until a tick has seen them).
+  - `pads.py` `Pads`: turns pads into `Input` keys (`pad_…`) and sticks (y down). `App.run` opens and polls it. pyglet
+    queues what its reader threads see and only its own event loop hands it out, so `poll()` does that; without it pads
+    are silently dead. Its XInput D-pad vector says "centred" on a direct right → left; `_dpad` reads the buttons.
+  - `store.py` `Store`, `Settings`; `menu.py` `Menu` and its items (they change an attribute of any object).
   - `sound.py` `Mixer` owns the only output stream (WASAPI on Windows); music decks are `Engine`s that are pulled, never
     `start_output()`ed. `RemoteComposer` keeps synthesis off the game's GIL (needs a `__main__` guard).
 - `launch.py` `launch(owner, kernel, dim, inputs, device)`: cached `wp.Launch` per call site, re-packs only changed
@@ -77,5 +81,8 @@ size, params and input-array hashes, host scene state and 12 music bars. Expecte
   time while its kernel time is unchanged); not explained — host-side or measurement, worth one profile.
 - 2026-12-31, 0.2.0: the game layer above. First game: Emberhold (side-scrolling base defence). RTX 3060 Ti, 480×270 canvas
   in a 1440×810 window with music and war decks: 353 fps on a 360 Hz screen, frame p50 2.8 / p99 5.1 ms, 0 underruns.
+- 2026-12-31, 0.3.0: pads, rebinding, menus, saved files, volume glides. Checked in a real window through pyglet's XInput
+  device with made-up pad states; **no physical pad has been tried**, nor DirectInput pads or rumble. Looking for pads
+  costs ~0.8 s at the start (`App.run(pads=False)` skips it).
 - Open: `Renderer` still knows the status bar and `LOOKS` (ascii/blocks/braille). (The pixel look for
   games is separate: `canvas.py`.)

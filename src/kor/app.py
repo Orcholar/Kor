@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import sys
 import time
+import warnings
 
 import warp as wp
 
 from .canvas import Canvas
 from .input import Input
+from .pads import Pads
 from .sound import Mixer
 
 
@@ -73,6 +75,7 @@ class App:
         self.title, self.window = title, window
         self.canvas = Canvas(*canvas, dev=dev)
         self.input = Input()
+        self.pads = Pads(self.input)
         self.mixer = mixer or Mixer()
         self.clock = Clock(hz)
         self.fps = 0.0
@@ -107,8 +110,9 @@ class App:
             game.draw(self.canvas, 1.0)
         return self.canvas
 
-    def run(self, game, silent=False, seconds=None):
-        """Open the window and play until quit() (or for `seconds`). Returns frame-time statistics in ms."""
+    def run(self, game, silent=False, seconds=None, pads=True):
+        """Open the window and play until quit() (or for `seconds`). Returns frame-time statistics in ms.
+        pads=False: no gamepads (looking for them takes most of a second at the start)."""
         import pyglet
         pyglet.options.debug_gl = False                       # before pyglet.gl: a glGetError per call costs a lot
         from pyglet import gl
@@ -136,6 +140,7 @@ class App:
             r = win.get_pixel_ratio()
             x0, y0, w, h = presenter.view(*picture())
             inp.mouse = ((x * r - x0) * cv.W / w, cv.H - (y * r - y0) * cv.H / h)
+            inp.device = "keys"
 
         def on_key_press(sym, mod):
             if sym == key.F11 or (sym in (key.RETURN, key.ENTER) and mod & key.MOD_ALT):
@@ -167,13 +172,24 @@ class App:
             self.quit()
             return handled
 
+        def focus(on):
+            self.pads.focus = on
+            if not on:
+                inp.release_all()
+
         win.push_handlers(on_key_press=on_key_press, on_key_release=on_key_release, on_mouse_press=on_mouse_press,
                           on_mouse_release=on_mouse_release, on_mouse_scroll=on_mouse_scroll, on_close=on_close,
                           on_mouse_motion=lambda x, y, dx, dy: move(x, y),
-                          on_mouse_drag=lambda x, y, dx, dy, b, m: move(x, y), on_deactivate=inp.release_all)
+                          on_mouse_drag=lambda x, y, dx, dy, b, m: move(x, y),
+                          on_activate=lambda: focus(True), on_deactivate=lambda: focus(False))
 
         times, work = [], []
         try:
+            if pads:
+                try:
+                    self.pads.open()
+                except Exception as e:                        # the game goes on without them
+                    warnings.warn(f"no gamepads: {e!r}")
             game.app = self
             game.load(self)
             self.mixer.start(silent)
@@ -183,6 +199,7 @@ class App:
                 now = time.perf_counter()
                 elapsed, last = now - last, now
                 win.dispatch_events()
+                self.pads.poll()
                 if self.want_fullscreen is not None:
                     on = not win.fullscreen if self.want_fullscreen == "toggle" else self.want_fullscreen
                     self.want_fullscreen = None
@@ -217,6 +234,7 @@ class App:
                     break
         finally:
             game.close()
+            self.pads.close()
             self.mixer.close()
             win.close()
         return stats(times[30:], work[30:])

@@ -49,7 +49,8 @@ class Mixer:
         self.voices = []                                      # [data, position, left, right]
         self.decks: dict[str, Deck] = {}
         self.current = None
-        self.sfx, self.music = sfx, music
+        self.sfx, self.music = sfx, music                     # volumes: set them at any time
+        self._was = [sfx, music]                              # … and pull() glides there, so nothing clicks
         self.stream = None
         self.running = False
         self.backend = "off"
@@ -97,10 +98,12 @@ class Mixer:
             for v in self.voices:
                 data, p, gl, gr = v
                 k = min(n, len(data) - p)
-                out[:k, 0] += data[p:p + k, 0] * (gl * self.sfx)
-                out[:k, 1] += data[p:p + k, 1] * (gr * self.sfx)
+                out[:k, 0] += data[p:p + k, 0] * gl
+                out[:k, 1] += data[p:p + k, 1] * gr
                 v[1] = p + k
             self.voices = [v for v in self.voices if v[1] < len(v[0])]
+            out *= self._volume(0, self.sfx, n)
+            music = self._volume(1, self.music, n)
             for d in self.decks.values():
                 if d.gain == 0.0 and d.target == 0.0:
                     continue
@@ -109,7 +112,7 @@ class Mixer:
                 step = d.rate * n / SR
                 g1 = min(d.target, d.gain + step) if d.target > d.gain else max(d.target, d.gain - step)
                 env = np.linspace(d.gain, g1, n, dtype=F32)[:, None]
-                out += d.engine.pull(n) * env * self.music
+                out += d.engine.pull(n) * env * music
                 d.gain = g1
         # transparent up to ±0.7, then a soft knee that never passes ±1
         over = np.abs(out) > 0.7
@@ -117,6 +120,10 @@ class Mixer:
             x = out[over]
             out[over] = np.sign(x) * (0.7 + 0.3 * np.tanh((np.abs(x) - 0.7) / 0.3))
         return out
+
+    def _volume(self, i, now, n):
+        was, self._was[i] = self._was[i], now
+        return F32(now) if was == now else np.linspace(was, now, n, dtype=F32)[:, None]
 
     def start(self, silent=False):
         self.running = True

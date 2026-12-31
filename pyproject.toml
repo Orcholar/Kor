@@ -1,6 +1,6 @@
 [project]
 name = "kor"
-version = "0.2.0"
+version = "0.3.0"
 description = "A GPU engine for living 2-D scenes with generative music: NVIDIA Warp kernels, a character-cell look, OpenGL presentation"
 readme = "README.md"
 authors = [

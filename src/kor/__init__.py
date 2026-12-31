@@ -11,11 +11,13 @@
     kor.app        App, Game: window, fixed-timestep loop, headless runs
     kor.canvas     the low-resolution canvas, lights, scaling to the window
     kor.sprites    Sheet (atlas) and SpriteBatch;  kor.font  text;  kor.particles  Particles
-    kor.input      actions bound to keys and mouse buttons
+    kor.input      actions bound to keys, mouse buttons and pads; rebinding;  kor.pads  gamepads, rumble
+    kor.menu       menus by keyboard, mouse or pad: sliders, toggles, choices, key bindings
+    kor.store      saved games and settings
     kor.sound      Mixer: sound effects over crossfading music; RemoteComposer (music in its own process)
 
     kor.gpu, kor.fx, kor.cells, kor.raster, kor.glyphs, kor.util   kernels and tables
 
 Importing `kor` itself loads nothing heavy; import the submodules you use."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

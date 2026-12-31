@@ -58,10 +58,26 @@ App("my game").run(MyGame())
 | `kor.canvas` | `Canvas`: colour + light mask, `light()`, `present()`, `image()` |
 | `kor.sprites` | `Sheet` (packs an atlas), `SpriteBatch` (ordered, alpha, tint, flash, flip, rotate, scale) |
 | `kor.particles`, `kor.font` | `Particles` (solid or glowing), a 5×7 font and `text()` |
-| `kor.input` | `Input`: actions with `down`, `pressed`, `released`, `axis` |
+| `kor.input` | `Input`: actions with `down`, `pressed`, `released`, `axis`, `stick`; `rebind`, `label` for prompts |
+| `kor.pads` | gamepads, plugged in at any time: buttons are keys (`pad_a`, `pad_l_left` …); `app.pads.rumble()` |
+| `kor.menu` | `Menu` of `Action`, `Slider`, `Toggle`, `Choice`, `KeyBind`, by keyboard, mouse or pad; submenus |
+| `kor.store` | `Store` (JSON per user; a crash while saving keeps the version before), `Settings` with defaults |
 | `kor.sound` | `Mixer`: effects over crossfading music decks; `RemoteComposer`: music from another process |
 
-`examples/hello_pixels.py` is a complete small game: `uv run python examples/hello_pixels.py`.
+Settings, menus and pads fit together:
+
+```python
+inp.bind("jump", "space", "pad_a")
+settings = Settings(Store("my game"), music=0.6, keys={})
+inp.apply(settings.keys)                                  # the player's own keys over the defaults
+menu = Menu("Paused", [Action("Resume", lambda: False),   # False leaves the menu
+                       Slider("Music", settings, "music", lambda v: setattr(app.mixer, "music", v)),
+                       KeyBind("Jump", inp, "jump")])
+# each tick while paused:  if not menu.update(inp, dt): settings.keys = inp.custom(); settings.save()
+# each frame:              menu.draw(hud, canvas.W / 2, 40)
+```
+
+`examples/hello_pixels.py` is a complete small game with all of it: `uv run python examples/hello_pixels.py`.
 Tests need no GPU, window or sound card: `uv run pytest`.
 
 ## Using it: shows
