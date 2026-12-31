@@ -13,7 +13,13 @@ both following the same `Machine`:
     a = Animator(m);  for name in a.update(dt, hero): ...      # hero.hurt is a bool
     b = AnimatorBlock(m, 10000);  b.update(dt, crowd)          # crowd.hurt is an array: the same rules, no loop
 
-An event fires exactly once each time its frame begins, also when one tick jumps over several frames or whole rounds."""
+An event fires exactly once each time its frame begins, also when one tick jumps over several frames or whole rounds.
+
+A block drives kor.actors by what changed; between changes the GPU goes on by itself:
+
+    clip = np.array([actors.clip("hero/" + s) for s in m.names])
+    i = b.changed;  actors.set(h[i], clip=clip[b.state[i]], start=b.start[i])      # (if you stop() some: only where state ≥ 0)
+    actors.flush(gbuffer, camera, t=b.now)"""
 
 from __future__ import annotations
 
@@ -127,7 +133,7 @@ class Machine:
     def passed(self, state, t):
         """How many events lie before t (for taking up a state in the middle). The end never counts as passed, or a state cut
         shorter by a live edit would last for ever."""
-        c, m = self.clips[self.names[state]], self.marks[state]
+        c, m, t = self.clips[self.names[state]], self.marks[state], max(t, 0.0)   # (< 0: it is yet to begin)
         rounds, r = divmod(t, c.length) if c.loop else (0, t)
         return int(rounds) * len(m) + sum(x < r - EPS for x, e in m if e is not None)
 
@@ -144,7 +150,7 @@ class Animator:
         self.id, self.start, self.cursor = state, at, passed
 
     def play(self, state, restart=True, ahead=0.0):
-        """Go to a state now, whatever the rules say. ahead: begin this many seconds into it."""
+        """Go to a state now, whatever the rules say. ahead: begin this many seconds into it (< 0: in so many)."""
         i = self.machine.ids[state]
         if restart or i != self.id:
             self._enter(i, self.now - ahead, self.machine.passed(i, ahead) if ahead else 0)
@@ -213,12 +219,15 @@ class AnimatorBlock:
         self.state = np.full(n, m.start if active else -1, np.int32)
         self.start = np.zeros(n)
         self.cursor = np.zeros(n, np.int64)
-        self.due = np.full(n, np.inf)
+        self.due, self.free = np.full(n, np.inf), np.full(n, np.inf)   # when the next event is, and rules may move them on
+        self.may = []                                         # per rule: whose state it applies to
         self.changed = np.arange(n) if active else np.arange(0)   # whose state or start changed in the last update()
-        self._touched = [self.changed]
+        self._touched = []
+        self._enter(self.changed, m.start, 0.0)
         self._schedule(np.arange(n))
 
     def _schedule(self, who):
+        """Notes when the next event is due, so that a tick has to look at nobody else."""
         m, s, c = self.machine, self.state[who], self.cursor[who]
         n = m.a_n[s]
         rounds, k = np.divmod(c, np.maximum(n, 1))
@@ -226,7 +235,11 @@ class AnimatorBlock:
         self.due[who] = np.where((n == 0) | ((rounds > 0) & ~m.a_loop[s]), np.inf, t)
 
     def _enter(self, who, state, at):
+        m = self.machine
         self.state[who], self.start[who], self.cursor[who] = state, at, 0
+        self.free[who] = at + m.a_least[state]
+        for may, (_, _, _, ok) in zip(self.may, m.rules):
+            may[who] = ok[state]
         self._touched.append(who)
 
     def play(self, who, state, restart=True, ahead=0.0):
@@ -244,7 +257,7 @@ class AnimatorBlock:
         """Frees slots: nothing more happens there until play()."""
         who = self._indices(who)
         self._enter(who, -1, self.now)
-        self.due[who] = np.inf
+        self._schedule(who)
 
     def _indices(self, who):
         who = np.atleast_1d(np.asarray(who))
@@ -256,7 +269,7 @@ class AnimatorBlock:
         for s in np.unique(self.state[who]):
             if s >= 0 and m.marks[s]:
                 w = who[self.state[who] == s]
-                t, times = self.now - self.start[w] + extra, np.array([x for x, e in m.marks[s] if e is not None])
+                t, times = np.maximum(self.now - self.start[w] + extra, 0), np.array([x for x, e in m.marks[s] if e is not None])
                 rounds, r = np.divmod(t, m.a_length[s]) if m.a_loop[s] else (np.zeros(len(w)), t)
                 self.cursor[w] = rounds.astype(np.int64) * len(m.marks[s]) + np.searchsorted(times, r - EPS)
 
@@ -272,9 +285,11 @@ class AnimatorBlock:
         self.now += dt
         self._run(np.flatnonzero(self.due <= self.now + EPS), fired)
         if m.rules:
-            free = self.now - self.start >= m.a_least[self.state] - EPS
-            for _, to, condition, ok in m.rules:
-                who = np.flatnonzero(ok[self.state] & free & condition(subjects))
+            if len(self.may) != len(m.rules):                 # (rules may still be added)
+                self.may = [ok[self.state] for *_, ok in m.rules]
+            free = self.free <= self.now + EPS
+            for may, (_, to, condition, _) in zip(self.may, m.rules):
+                who = np.flatnonzero(may & free & condition(subjects))
                 if who.size:
                     free[who] = False
                     self._enter(who, to, self.now)
@@ -290,7 +305,7 @@ class AnimatorBlock:
             s = self.state[who]
             e = m.a_event[m.a_first[s] + self.cursor[who] % m.a_n[s]]
             self.cursor[who] += 1
-            for i in np.unique(e):
+            for i in np.flatnonzero(np.bincount(e + 1)) - 1:  # (np.unique takes ten times as long)
                 w = who[e == i]
                 if i >= 0:
                     fired.setdefault(m.events[i], []).append(w)

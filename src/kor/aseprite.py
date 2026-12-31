@@ -11,7 +11,7 @@ doesn't matter, so an artist can hide them while drawing.
 Read: RGBA, grayscale and indexed; layers, groups, opacity, all cel types (linked, compressed, tilemaps with flips), z-index,
 tags with direction and repeat, slices with pivots, palettes, text and colour of user data. Not read: colour profiles
 (files are taken as sRGB), typed user-data properties, tilesets kept in another file (an AseError).
-Blend modes: all but hue, saturation, colour and luminosity, which are shown as normal (`a.approximated` names those layers).
+All blend modes; one that a later Aseprite may add is shown as normal (`a.approximated` names those layers).
 
 write() makes simple files, for tests and for handing code-drawn sprites to an artist.
 Format: https://github.com/aseprite/aseprite/blob/main/docs/ase-file-specs.md"""
@@ -19,6 +19,7 @@ Format: https://github.com/aseprite/aseprite/blob/main/docs/ase-file-specs.md"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 import os
 import struct
 import zlib
@@ -62,6 +63,12 @@ class Cel:
     link: int = -1
     text: str = ""
     color: tuple | None = None
+
+    @cached_property
+    def hard(self):
+        """Every pixel is opaque or not there at all."""
+        a = self.rgba[..., 3]
+        return bool(((a == 0) | (a == 255)).all())
 
 
 @dataclass
@@ -267,6 +274,8 @@ class Aseprite:
                 raise AseError(f"frame {f} is linked to a cel that doesn't exist")
         elif kind in (0, 2):
             w, h = c.get("HH")
+            if w * h > MAX_SIDE * MAX_SIDE:
+                raise AseError(f"frame {f}: impossible size of a cel")
             size = w * h * self.depth // 8
             data = c.take(size) if kind == 0 else _inflate(c.rest(), size)
             self._raw.append((cel, self._pixels(data, (h, w)), self.layers[layer].background))
@@ -274,6 +283,8 @@ class Aseprite:
             w, h, bits, m_id, m_x, m_y, m_d, _ = c.get("HHHIIII10s")
             if bits != 32:
                 raise AseError(f"frame {f}: tilemap with {bits} bits per tile")
+            if w * h > MAX_SIDE * MAX_SIDE:
+                raise AseError(f"frame {f}: impossible size of a tilemap")
             grid = np.frombuffer(_inflate(c.rest(), w * h * 4), "<u4").reshape(h, w)
             self._raw.append((cel, self._tilemap(grid, self.layers[layer], m_id, m_x, m_y, m_d), False))
         else:
@@ -304,7 +315,7 @@ class Aseprite:
         ids, (n, th, tw) = grid & m_id, ts.tiles.shape[:3]
         if grid.size and ids.max() >= n:
             raise AseError(f"layer {layer.name!r} uses a tile that doesn't exist")
-        if grid.shape[0] * th > 4 * MAX_SIDE or grid.shape[1] * tw > 4 * MAX_SIDE:
+        if grid.size * th * tw > MAX_SIDE * MAX_SIDE:
             raise AseError(f"layer {layer.name!r}: impossible size")
         t = ts.tiles[ids]                                     # (rows, cols, th, tw, …)
         # the diagonal flip comes first, then left-right and top-down
@@ -367,11 +378,25 @@ class Aseprite:
         return self._render(frame, roots, True) if roots else None
 
     def _render(self, frame, roots, material):
+        order = self._order(frame, roots, material)
+        if all(isinstance(c, Cel) and la.blend == 0 and la.opacity * c.opacity == 1 and c.hard for la, c in order):
+            out = np.zeros((self.h, self.w, 4), np.uint8)     # nearly all pixel art: nothing to blend, ten times as fast
+            for _, c in order:
+                if at := self._place(c.x, c.y, c.rgba):
+                    to, a = out[at[0]], c.rgba[at[1]]
+                    np.copyto(to, a, where=a[..., 3:] > 0)
+            return out
         out = np.zeros((self.h, self.w, 4), F32)
-        self._compose(out, frame, roots, material)
+        self._compose(out, frame, order, material)
         return (out * 255 + 0.5).astype(np.uint8)
 
-    def _compose(self, out, frame, ids, material):
+    def _place(self, x, y, a):
+        """Where a picture at (x, y) lies on the canvas, and which part of it does; None: it lies outside."""
+        x0, y0, x1, y1 = max(x, 0), max(y, 0), min(x + a.shape[1], self.w), min(y + a.shape[0], self.h)
+        return (np.s_[y0:y1, x0:x1], np.s_[y0 - y:y1 - y, x0 - x:x1 - x]) if x0 < x1 and y0 < y1 else None
+
+    def _order(self, frame, ids, material):
+        """[(layer, its cel, or its number for a group that is drawn by itself first)] from the back to the front."""
         order = []
 
         def collect(i, forced):
@@ -390,17 +415,18 @@ class Aseprite:
 
         for i in ids:
             collect(i, material)
-        for _, _, la, what in sorted(order, key=lambda o: o[:2]):
+        return [o[2:] for o in sorted(order, key=lambda o: o[:2])]
+
+    def _compose(self, out, frame, order, material):
+        for la, what in order:
             if isinstance(what, Cel):
                 x, y, a = what.x, what.y, what.rgba.astype(F32) / 255
                 opacity = la.opacity * what.opacity
             else:
                 x, y, a, opacity = 0, 0, np.zeros_like(out), la.opacity
-                self._compose(a, frame, self._kids.get(what, ()), material)
-            x0, y0 = max(x, 0), max(y, 0)
-            x1, y1 = min(x + a.shape[1], self.w), min(y + a.shape[0], self.h)
-            if x0 < x1 and y0 < y1:
-                lay(out[y0:y1, x0:x1], a[y0 - y:y1 - y, x0 - x:x1 - x], opacity, la.blend)
+                self._compose(a, frame, self._order(frame, self._kids.get(what, ()), material), material)
+            if at := self._place(x, y, a):
+                lay(out[at[0]], a[at[1]], opacity, la.blend)
 
     def pivot(self, frame):
         """The origin at a frame, in canvas pixels, or None: the pivot of the slice called "pivot" or "origin", else of the
@@ -424,6 +450,25 @@ def _soft(b, s):
     return np.where(s <= 0.5, b - (1 - 2 * s) * b * (1 - b), b + (2 * s - 1) * (d - b))
 
 
+def _light(c):
+    return c @ np.array([0.3, 0.59, 0.11], F32)[:, None]
+
+
+def _sat(c):
+    return c.max(-1, keepdims=True) - c.min(-1, keepdims=True)
+
+
+def _with_light(c, li):
+    c = c + (li - _light(c))
+    lo, hi = c.min(-1, keepdims=True), c.max(-1, keepdims=True)
+    c = np.where(lo < 0, li + (c - li) * li / np.maximum(li - lo, 1e-6), c)
+    return np.where(hi > 1, li + (c - li) * (1 - li) / np.maximum(hi - li, 1e-6), c)
+
+
+def _with_sat(c, sat):
+    return (c - c.min(-1, keepdims=True)) * sat / np.maximum(_sat(c), 1e-6)
+
+
 def _over(a, b):
     """a / b, with 0 / 0 = 0 and n / 0 = 1."""
     return np.where(a <= 0, 0, np.minimum(1, a / np.maximum(b, 1e-6)))
@@ -431,7 +476,11 @@ def _over(a, b):
 
 _BLEND = {1: lambda b, s: b * s, 2: lambda b, s: b + s - b * s, 3: lambda b, s: _hard(s, b), 4: np.minimum, 5: np.maximum,
           6: lambda b, s: _over(b, 1 - s), 7: lambda b, s: 1 - _over(1 - b, s), 8: _hard, 9: _soft,
-          10: lambda b, s: np.abs(b - s), 11: lambda b, s: b + s - 2 * b * s, 16: lambda b, s: np.minimum(1, b + s),
+          10: lambda b, s: np.abs(b - s), 11: lambda b, s: b + s - 2 * b * s,
+          12: lambda b, s: _with_light(_with_sat(s, _sat(b)), _light(b)),
+          13: lambda b, s: _with_light(_with_sat(b, _sat(s)), _light(b)),
+          14: lambda b, s: _with_light(s, _light(b)), 15: lambda b, s: _with_light(b, _light(s)),
+          16: lambda b, s: np.minimum(1, b + s),
           17: lambda b, s: np.maximum(0, b - s), 18: _over}
 
 
@@ -439,7 +488,8 @@ def lay(under, over, opacity=1.0, blend=0):
     """Lays straight-alpha picture `over` on `under` (float 0 … 1, same size), in place."""
     sa, ba, bc, sc = over[..., 3:] * F32(opacity), under[..., 3:], under[..., :3], over[..., :3]
     if blend in _BLEND:
-        sc = sc + (_BLEND[blend](bc, sc) - sc) * ba           # only where there is something to blend with
+        k = 1 - (1 - ba) * (1 - ba * sa)                      # only where there is something to blend with, as Aseprite does
+        sc = sc + (_BLEND[blend](bc, sc) - sc) * k
     ra = sa + ba - sa * ba
     under[..., :3] = np.where(ra > 0, bc + (sc - bc) * (sa / np.maximum(ra, 1e-9)), 0)
     under[..., 3:] = ra
