@@ -77,8 +77,66 @@ menu = Menu("Paused", [Action("Resume", lambda: False),   # False leaves the men
 # each frame:              menu.draw(hud, canvas.W / 2, 40)
 ```
 
-`examples/hello_pixels.py` is a complete small game with all of it: `uv run python examples/hello_pixels.py`.
+Bars, scores and other text that rarely changes belong in a `kor.font.TextLayer` instead of a `SpriteBatch`: used the same
+way, it costs almost nothing while it stays the same. `examples/hello_pixels.py` is a complete small game with all of it: `uv run python examples/hello_pixels.py`.
 Tests need no GPU, window or sound card: `uv run pytest`.
+
+## Games: the lit stage
+
+![The river scene at dusk](docs/river.png)
+
+Drawn pixel art in computed light. Sprites are drawn flat, without light or shadow; kor works out the rest for every
+frame: light that bounces and is blocked, a sun with shadows and shafts, mist, a river that mirrors the scene, wind, fire,
+smoke, rain, bloom and grading. Pixels stay crisp, light is smooth. A `Stage` takes the place of the `Canvas`:
+
+```python
+from kor.actors import Actors
+from kor.app import App, Game
+from kor.assets import Assets
+from kor.backdrop import Fires, Land, Ridge, Sky
+from kor.finish import NIGHT, Water
+from kor.stage import Stage
+
+class MyGame(Game):
+    def load(self, app):
+        self.t = 0.0
+        self.art = Assets("art")                         # .aseprite, .png, .wav; poll() reloads what you save while it runs
+        self.people = Actors(self.art.sheet(app.canvas.dev), 1000, clips=self.art.clips)
+        self.hero = self.people.add("hero/run", 100, 180)      # file "hero", tag "run": the GPU picks the frame
+        self.ground, self.fires = Land([Ridge([0.0], 180, (0.05, 0.04, 0.03), solid=1.0)]), Fires()
+        self.fires.add(240, 180)
+        app.canvas.look, app.canvas.water = NIGHT, Water(y=200)
+
+    def update(self, dt):
+        self.t += dt
+        self.art.poll()
+        self.app.canvas.wind.update(dt)
+
+    def draw(self, stage, alpha):
+        stage.begin(camera=(0, 0), t=self.t)
+        stage.sky(Sky(light=(0.03, 0.05, 0.08)))         # from the back to the front
+        stage.land(self.ground)
+        stage.actors(self.people)
+        stage.fires(self.fires)
+
+App("my game", canvas=Stage(480, 270)).run(MyGame())
+```
+
+| module | what it holds |
+| --- | --- |
+| `kor.stage` | `Stage`: the frame, in order; parallax layers, `lamp()`, `rain()`, `overlay` for the HUD |
+| `kor.actors` | `Actors`: up to 100,000 animated sprites that live on the GPU; what doesn't change costs nothing |
+| `kor.backdrop` | `Sky`, `Land` (ridges), `Fires` (flame, smoke, light), `Rain` |
+| `kor.light` | `LightField`: 2-D global illumination by radiance cascades, up to hundreds of lamps |
+| `kor.finish` | `Look` (moods to mix: `DAY`, `DUSK`, `NIGHT`, `STORM`), `Water`, `Overlay` |
+| `kor.assets`, `kor.aseprite` | files by name, reloaded while the game runs; layers called normal, glow, gloss and solid are materials |
+| `kor.anim` | `Clip`, state `Machine`s with an `Animator` (or an `AnimatorBlock` for thousands), `Spring`, `Tween` |
+| `kor.shaders` | `@surface`: a Python function as a shader over the canvas; `Live` reloads it when the file is saved |
+| `kor.gbuffer`, `kor.wind` | the surfaces all of them write; the one wind they all ask |
+
+`uv run python examples/river.py` is the scene above, to ride through. It takes 1.3 ms of GPU and 0.5 ms of Python time a
+frame at 1920×1080 on an RTX 3060 Ti, and holds 360 fps there; `tools/bench.py` measures scenes against such a budget.
+[DESIGN.md](DESIGN.md) explains how the parts fit together.
 
 ## Using it: shows
 

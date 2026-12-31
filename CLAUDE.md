@@ -3,8 +3,8 @@
 A GPU engine for living 2-D scenes with generative music, split out of claude fm on 2026-11-25
 (https://github.com/Desto2000/claudefm, usually checked out next to this one — now its first app, and its CLAUDE.md has the
 long history of how each part was measured).
-Repo: https://github.com/Desto2000/Kor (public, branch main). The next intended app is a side-scrolling
-base-defence game; keep kor free of app specifics.
+Repo: https://github.com/Desto2000/Kor (public, branch main). Its game is Emberhold, a side-scrolling
+base defence; keep kor free of app specifics.
 
 ## Environment and constraints
 
@@ -42,16 +42,22 @@ base-defence game; keep kor free of app specifics.
   - `store.py` `Store`, `Settings`; `menu.py` `Menu` and its items (they change an attribute of any object).
   - `sound.py` `Mixer` owns the only output stream (WASAPI on Windows); music decks are `Engine`s that are pulled, never
     `start_output()`ed. `RemoteComposer` keeps synthesis off the game's GIL (needs a `__main__` guard).
+- The lit stage (0.4.0; DESIGN.md has the frame, the contracts and the budget): `gbuffer.py` (surfaces, linear light), `wind.py`,
+  `light.py` (radiance cascades), `finish.py` (sun, water, mist, bloom, grading, overlay), `actors.py`, `backdrop.py`, `stage.py`; content:
+  `assets.py`, `aseprite.py`, `anim.py`, `shaders.py`. `examples/river.py` with `river_art.py` (art drawn by numpy) is its show piece:
+  look at it after changing any of these (`Scene(...).stage.image(1920, 1080)`); numbers alone don't show ugliness.
 - `launch.py` `launch(owner, kernel, dim, inputs, device)`: cached `wp.Launch` per call site, re-packs only changed
-  args; `FrameGraph`: a frame's launches as one CUDA graph (params updated via `cuGraphExecKernelNodeSetParams`).
+  args (structs by content); `upload()` numpy → device as a launch, so it keeps its place in the frame; `FrameGraph`: a frame's
+  launches as one CUDA graph (params updated via `cuGraphExecKernelNodeSetParams`). `App.run` uses it for every game: what Warp does at
+  once (copy, assign, numpy) splits the frame if it touches arrays of waiting launches; raw pointers need `staging()` first.
 - `cells.py` (`Atlas`, `k_cells_ascii/blocks/braille`), `raster.py` (`raster_kernel(cw, ch, hcw)` → `k_raster`,
   `k_raster_view`), `gpu.py` (Warp funcs, `k_dots`, `k_dissolve`), `fx.py` (fire sim, smoke, embers, reflection,
   fog, weather particles, snow), `glyphs.py` (ramps, ink, 2×4 glyph shapes), `util.py` (rgb, stops, noise).
 
 ## Rules that keep it fast and correct
 
-- Every kernel goes through `launch()`. Keep launch sizes fixed per scene (pass active counts as params) or the
-  frame's CUDA graph is re-captured.
+- Every kernel goes through `launch()`. Launch sizes that stay the same are cheapest (pass active counts as params); a changed
+  one updates its node of the frame's graph, nothing is captured anew.
 - No Warp calls on worker threads (Warp's docs don't cover multi-threaded host use): `prepare()` runs setup and
   `GScene.pack()` (arrays stay host-side `Packed`), `commit()` copies on the main thread. Apps that prefetch should
   `sys.setswitchinterval(0.0005)` (at 5 ms, GIL handoffs cost the render loop 13–21 ms).
@@ -63,7 +69,9 @@ base-defence game; keep kor free of app specifics.
 
 ## Verifying changes
 
-`uv run pytest` covers the game layer on Warp's CPU device (~20 s with a cold kernel cache, ~1 s after).
+`uv run pytest` covers the game layer on Warp's CPU device, without a window (run the files in parallel: ~15 s; the first run
+compiles kernels). `uv run python tools/bench.py [--load tools/bench_river.py]` measures frame times against the budget; only on
+a quiet machine, a busy CPU doubles the Python figures.
 
 For the show side:
 
@@ -84,5 +92,11 @@ size, params and input-array hashes, host scene state and 12 music bars. Expecte
 - 2026-12-31, 0.3.0: pads, rebinding, menus, saved files, volume glides. Checked in a real window through pyglet's XInput
   device with made-up pad states; **no physical pad has been tried**, nor DirectInput pads or rumble. Looking for pads
   costs ~0.8 s at the start (`App.run(pads=False)` skips it).
+- 2026-12-31, 0.4.0: the lit stage, assets, animation, shaders; frames of games as one CUDA graph. 1920×1080, medians: the stress scene
+  (10,000 actors, 100 lamps, light, water, bloom) 1.0 ms GPU + 0.27 ms Python, the river scene 1.3 + 0.5; the river in a real window
+  360 fps, frame p99 3.3 ms. Emberhold's p99 with music: no gain on a quiet machine (~3.4 ms either way), far fewer slow frames
+  when the CPU is busy. **Not tried**: saving from Aseprite itself (the reader was checked against files it wrote), other cards.
+- Whole art pixels: the camera moves by them (4 screen pixels at 1080p), as in most pixel-art games. Smooth sub-pixel scrolling
+  would need every parallax layer to be composed at window size.
 - Open: `Renderer` still knows the status bar and `LOOKS` (ascii/blocks/braille). (The pixel look for
   games is separate: `canvas.py`.)
