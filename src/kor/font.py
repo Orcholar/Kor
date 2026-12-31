@@ -1,8 +1,14 @@
-"""A 5×7 bitmap font for the pixel look, as sprites: add_font(sheet) before build(), then text(batch, ...)."""
+"""A 5×7 bitmap font for the pixel look, as sprites: add_font(sheet) before build(), then text(batch, ...).
+
+A HUD says the same thing for many frames, so text() remembers the sprites of each line it drew. Given a TextLayer instead
+of a SpriteBatch, a HUD that didn't change isn't even sent to the GPU again."""
 
 from __future__ import annotations
 
 import numpy as np
+
+from .launch import launch
+from .sprites import TILE, SpriteBatch, k_sprites
 
 HEIGHT = 8
 # ASCII 32–126, five columns per glyph, bit 0 at the top (the classic 5×7 LCD character set)
@@ -39,8 +45,36 @@ def width(sheet, s, scale=1, prefix="font"):
     return max(0, sum(sheet.regions.get(f"{prefix}:{c}", sheet.regions[f"{prefix}:?"]).w + 1 for c in s) - 1) * scale
 
 
+RUNS = 1024                                                  # lines remembered per batch; then the oldest goes
+
+
 def text(batch, s, x, y, color=(1, 1, 1), *, align=0.0, scale=1, alpha=1.0, shadow=(0.05, 0.04, 0.07), prefix="font"):
-    """One line with its top-left at (x, y); align 0.5 centres it on x, 1 right-aligns. Returns its width."""
+    """One line with its top-left at (x, y); align 0.5 centres it on x, 1 right-aligns. Returns its width.
+    The same line at the same place costs ~1 µs from the second time on (~2 µs per character the first time)."""
+    if type(batch).draw is not SpriteBatch.draw:
+        return _draw(batch, s, x, y, color, align, scale, alpha, shadow, prefix)
+    sheet = batch.sheet
+    runs = batch.__dict__.get("_runs")
+    if runs is None or batch._runs_of != (sheet, sheet.version):
+        runs, batch._runs_of = {}, (sheet, sheet.version)
+        batch._runs = runs
+    key = (s, x, y, color, align, scale, alpha, shadow, prefix, batch.lit, batch.camera)
+    try:
+        run = runs.get(key)
+    except TypeError:                                         # a colour given as a list or an array
+        return _draw(batch, s, x, y, color, align, scale, alpha, shadow, prefix)
+    if run is None:
+        at = len(batch.rows)
+        w = _draw(batch, s, x, y, color, align, scale, alpha, shadow, prefix)
+        if len(runs) >= RUNS:
+            del runs[next(iter(runs))]
+        runs[key] = batch.rows[at:], w
+        return w
+    batch.rows += run[0]
+    return run[1]
+
+
+def _draw(batch, s, x, y, color, align, scale, alpha, shadow, prefix):
     regs = batch.sheet.regions
     w = width(batch.sheet, s, scale, prefix)
     x = int(x - w * align)
@@ -52,3 +86,22 @@ def text(batch, s, x, y, color=(1, 1, 1), *, align=0.0, scale=1, alpha=1.0, shad
                 batch.draw(r, cx, y + dx, scale=float(scale), tint=col, alpha=alpha)
             cx += (r.w + 1) * scale
     return w
+
+
+class TextLayer(SpriteBatch):
+    """A SpriteBatch for what rarely changes (a HUD: text, icons, bars). Fill it every frame as usual: when that comes out
+    as it did last time, flush() draws what the GPU still has instead of packing, sending and sorting it again."""
+
+    sent = None                                               # (the sheet and its version, the canvas, the rows)
+
+    def flush(self, canvas):
+        rows, of = self.rows, (self.sheet, self.sheet.version, canvas)
+        if rows and self.sent is not None and self.sent[0] == of and self.sent[1] == rows:
+            launch(self, k_sprites, dim=(canvas.H, canvas.W), device=canvas.dev,
+                   inputs=[canvas.color, canvas.mask, self.inst, self.count, self.items, self.tw, self.sheet.atlas])
+            return
+        if self.inst is not None and (self.tw, self.th) != (-(-canvas.W // TILE), -(-canvas.H // TILE)):
+            self.inst = None                                  # its tiles are for a canvas of another size: make them anew
+        super().flush(canvas)
+        if rows:
+            self.sent = of, rows.copy()

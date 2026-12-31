@@ -14,7 +14,7 @@ import numpy as np
 import warp as wp
 
 from .gbuffer import Surface, put_surface
-from .launch import launch
+from .launch import launch, upload
 from .util import F32
 from .wind import Wind, WindState, wind_at
 
@@ -25,7 +25,7 @@ vec12 = wp.types.vector(length=12, dtype=float)
 vec16 = wp.types.vector(length=16, dtype=float)
 
 # The columns, on the host and on the device: one array, column after column, so that neighbours that change together (x and y)
-# travel as one block. `order`: the slot of the actor with this rank (not per actor, but it changes when y-sorting does).
+# travel as one block (GROUPS). `order`: the slot of the actor with this rank (not per actor, but it changes when y-sorting does).
 COLS = ("order", "x", "y", "vx", "vy", "since", "clip", "start", "rate", "flip", "alpha", "flash", "glow", "r", "g", "b", "lit",
         "sx", "sy", "angle", "sway", "far")
 C = {name: i for i, name in enumerate(COLS)}
@@ -33,8 +33,10 @@ C_ORDER, C_X, C_Y, C_VX, C_VY, C_SINCE, C_CLIP, C_START, C_RATE, C_FLIP, C_ALPHA
     C_SY, C_ANGLE, C_SWAY, C_FAR = range(len(COLS))             # (constants, for the kernels)
 DEFAULT = np.array([c in ("rate", "alpha", "glow", "r", "g", "b", "lit", "sx", "sy") for c in COLS], F32)
 TIMES = ("since", "start")                                    # kept as float64 on the host: see _times()
-BRIDGE = 16384                                                # floats sent for nothing rather than starting another copy
+GROUPS = (C_ORDER, C_X, C_CLIP, C_ALPHA, C_SX, len(COLS))      # where a new block begins: what changes together travels together
 EPOCH = 1024.0                                                # seconds after which times are counted from a new zero
+SLACK = 0.00025                                               # how wrong float32 seconds may be by then: at a tick on which a
+                                                              # frame begins, it must show, as kor.anim says, not one tick later
 
 
 @wp.func_native("""
@@ -74,7 +76,7 @@ def k_place(cols: wp.array2d(dtype=float), n: int, clips: wp.array(dtype=wp.vec4
         return
 
     c = clips[clip]                                         # first frame, count, seconds in all, loops?
-    age = (t - cols[C_START, i]) * cols[C_RATE, i]
+    age = (t - cols[C_START, i] + SLACK) * cols[C_RATE, i]
     if c[3] > 0.0:
         age = age - wp.floor(age / c[2]) * c[2]
     f = int(c[0])
@@ -132,10 +134,10 @@ def k_place(cols: wp.array2d(dtype=float), n: int, clips: wp.array(dtype=wp.vec4
                     cols[C_GLOW, i] * (1.0 - flash), cols[C_FAR, i], co * wp.sign(sx), si * wp.sign(sx),
                     wp.sign(sx) * wp.sign(sy), 0.0)
 
-    tx0 = wp.max(int(cx - ex), 0) // TILE                    # (int() rounds towards 0: fine left of and above the canvas)
-    ty0 = wp.max(int(cy - ey), 0) // TILE
-    tx1 = wp.min(int(wp.ceil(cx + ex)) - 1, W - 1) // TILE
-    ty1 = wp.min(int(wp.ceil(cy + ey)) - 1, H - 1) // TILE
+    tx0 = int(wp.max(cx - ex, 0.0)) // TILE                  # (cut off before int(): a huge scale must not overflow it)
+    ty0 = int(wp.max(cy - ey, 0.0)) // TILE
+    tx1 = (int(wp.ceil(wp.min(cx + ex, float(W)))) - 1) // TILE
+    ty1 = (int(wp.ceil(wp.min(cy + ey, float(H)))) - 1) // TILE
     word = k // 32
     for ty in range(ty0, ty1 + 1):
         for tx in range(tx0, tx1 + 1):
@@ -213,19 +215,35 @@ def k_actors(g: Surface, geo: wp.array(dtype=vec16), look: wp.array(dtype=vec12)
         put_surface(g, i, j, albedo * d, a1, rest[0] * d, normal * d, rest[1] * d, emit * d, rest[2] * d, rest[3] * d)
 
 
+def _rank_key(z, born):
+    """One integer that sorts by z, then by age."""
+    z = (np.asarray(z, F32) + F32(0)).view(np.int32).astype(np.int64)   # a float's bits (+0: −0 is 0) …
+    return ((z ^ ((z >> 31) & 0x7FFFFFFF)) << 32) | born      # … in the order of the numbers, negative ones too
+
+
+def _argsort(k):
+    """A crowd sorted by y every frame hardly changes its order, and the stable sort is quick with what is almost sorted; the
+    other one with anything else."""
+    near = np.count_nonzero(k[64:] < k[:-64]) * 8 < len(k)
+    return np.argsort(k, kind="stable" if near else None)
+
+
 class Actors:
     """Sprites from `sheet` (already built). add() gives handles (ints, valid until remove()); set() changes any columns of
     one actor or of thousands, and may be called as often as you like: flush() sends what changed in one or a few blocks.
 
     x, y      world pixels, y down, where the image's origin is
-    vx, vy    pixels/s: the GPU moves it, from (x, y) at time `since` (see move())
+    vx, vy    pixels/s: the GPU moves it, from (x, y) at time `since`. To turn or stop on the way, use move().
     clip      the name of a clip (set_clips(), Sheet.add_anim) or of a single image, or the number clip() gives
     start     when the clip began, `rate` how fast it runs. Changing the rate of a running clip makes it jump.
+              since and start are, if add() isn't told, the time of the last flush() (0 before the first); set() leaves them
+              as they are.
     flip      mirrored;  scale, or sx, sy;  angle: radians, clockwise on screen
     tint      (r, g, b), factors in linear light;  alpha;  flash: 0 … 1 towards white, seen in the dark too
     glow      factor for what the image gives off;  lit: 1 seen by the light, 0 shown as drawn;  far: 0 … 1, for the mist
     sway      how many pixels a wind of 1 shifts the end of the image that is a full height away from its origin
-    z         order: higher is in front; equal: the later added. Changing it sorts all actors on the host (~1 ms for 10,000)
+    z         order: higher is in front; equal: the later added. Changing it for many costs a sort on the host (10,000
+              sorted by y while they walk: about 0.6 ms in all)
 
     Beyond `capacity` add() gives a handle that draws nothing, and counts it in `dropped`."""
 
@@ -239,6 +257,7 @@ class Actors:
         self.z = np.zeros(cap, F32)
         self.born = np.zeros(cap, np.int64)
         self.births = 0
+        self.key = np.zeros(cap, np.int64)
         self.live = np.zeros(cap, bool)
         self.live[-1] = True
         self.free = np.arange(self.capacity)[::-1].copy()     # a stack: free[:nfree]
@@ -246,8 +265,9 @@ class Actors:
         self.lo, self.hi = [cap] * len(COLS), [0] * len(COLS)  # what changed in each column since the last flush
         self.sent = 0                                         # floats copied to the device in the last flush
         self.unsorted = False
-        self.n = 0                                            # ranks in use
-        self.epoch = 0.0
+        self.ranked = np.zeros(0, np.int64)                   # slots, back to front, and the keys that put them there
+        self.keys = np.zeros(0, np.int64)
+        self.epoch = self.now = 0.0                           # what device times count from; the time of the last flush
         self.ids, self.names, self.clips = {}, [], {}
         self.version = None
         self.dev = None
@@ -260,14 +280,17 @@ class Actors:
     def set_clips(self, clips):
         """{name: (names of the frames in the sheet, seconds of each (or one number for all), loop)}. Adds to those there are;
         a clip given again changes for everyone who plays it."""
+        new = {}
         for name, (frames, secs, loop) in clips.items():
+            frames = (frames,) if isinstance(frames, str) else frames
             secs = np.broadcast_to(np.asarray(secs, float), len(frames)) if len(frames) else ()
-            if not len(secs) or min(secs) < 0 or sum(secs) <= 0:
-                raise ValueError(f"clip {name!r}: needs frames, and durations ≥ 0 that aren't all 0")
+            if not len(secs) or not min(secs) >= 0 or not 0 < sum(secs) < math.inf:    # (NaN fails every comparison)
+                raise ValueError(f"clip {name!r}: needs frames, and finite durations ≥ 0 that aren't all 0")
             for f in frames:
                 if f not in self.sheet.regions:
                     raise KeyError(f"clip {name!r}: the sheet has no image {f!r}")
-            self.clips[name] = (tuple(frames), tuple(map(float, secs)), bool(loop))
+            new[name] = (tuple(frames), tuple(map(float, secs)), bool(loop))
+        self.clips |= new                                     # (all of them, or none if one is wrong)
         self.version = None
 
     def clip(self, name) -> int:
@@ -291,14 +314,16 @@ class Actors:
                 secs, loop = [0.1] * len(names), True
             else:
                 names, secs, loop = [name], [1.0], False
+            if not names:                                     # an animation without frames shows nothing, not its neighbour
+                names, secs = [None], [1.0]
             clips.append((len(frames), len(names), sum(secs), loop))
             end = 0.0
             for f, s in zip(names, secs):
                 end += s
                 r = regions.get(f)                            # (None: gone since the sheet was loaded again)
                 frames.append((r.u, r.v, r.w, r.h, r.ox, r.oy, end, 0) if r else (0, 0, 0, 0, 0, 0, end, 0))
-        self.h_clips = np.array(clips or [(0, 1, 1, 0)], F32)
-        self.d_clips = wp.array(self.h_clips, dtype=wp.vec4, device=self.dev)
+        self.h_clips = np.array(clips or [(0, 1, 1, 0)], float)   # (float64: _times() counts off a day's worth of rounds)
+        self.d_clips = wp.array(self.h_clips.astype(F32), dtype=wp.vec4, device=self.dev)
         self.d_frames = wp.array(np.array(frames or [(0,) * 8], F32), dtype=vec8, device=self.dev)
         none = wp.zeros((1, 1), dtype=wp.vec4, device=self.dev)
         self.atlases = [none if a is None else a for a in self.sheet.surfaces()]
@@ -308,41 +333,43 @@ class Actors:
     def add(self, clip, x=0.0, y=0.0, *, n=None, **cols):
         """One actor → its handle; or, with n or any array among the arguments, that many → an array of handles."""
         cols |= {"clip": clip, "x": x, "y": y}
+        sizes = {len(v) for c, v in cols.items() if np.ndim(v) == (2 if c == "tint" else 1)
+                 and not (c == "scale" and isinstance(v, tuple))}
+        if len(sizes - {1}) > 1 if n is None else sizes - {1, n}:
+            raise ValueError(f"arrays of different lengths: {sorted(sizes)}" + (f" for n={n}" if n is not None else ""))
         if n is None:
-            sizes = {len(v) for c, v in cols.items() if np.ndim(v) == (2 if c == "tint" else 1)
-                     and not (c == "scale" and isinstance(v, tuple))}
-            if len(sizes - {1}) > 1:
-                raise ValueError(f"arrays of different lengths: {sorted(sizes)}")
             n = min(sizes, key=lambda k: k == 1) if sizes else None
         if n == 0:
             return np.zeros(0, int)
+        self._check(cols)                                     # (before anything has changed)
         m = 1 if n is None else n
         take = min(m, self.nfree)
         self.dropped += m - take
         h = np.full(m, self.capacity)
         h[:take] = self.free[self.nfree - take:self.nfree][::-1]
-        self._check(cols)                                     # (before anything has changed)
         self.nfree -= take
         self.live[h] = True
         self.born[h] = np.arange(self.births, self.births + m)
         self.births += m
-        i = int(h[0]) if n is None else h
-        lo, hi = h.min(), h.max()
-        for c in range(1, len(COLS)):                         # what the slot's last owner left (most columns are as they were)
-            if (self.host[c, i] != DEFAULT[c]).any() and COLS[c] not in TIMES:
+        i, lo, hi = int(h[0]) if n is None else h, int(h.min()), int(h.max())
+        used = self.host[:, h] != DEFAULT[:, None]            # what the slot's last owner left (most columns are as they were)
+        for c in np.flatnonzero(used.any(1)).tolist():
+            if c != C_ORDER and COLS[c] not in TIMES:
                 self.host[c, i] = DEFAULT[c]
                 self._touch(c, lo, hi)
-        for c in TIMES:
-            self.time[c][i] = 0.0
-            self._touch(C[c], lo, hi)
-        self.z[i] = 0.0
+        self.z[i], self.key[i] = 0.0, self.born[i]            # (_rank_key() of z = 0)
         self.unsorted = True
-        self.set(i, **cols)
+        try:
+            self._put(i, lo, hi, {"since": self.now, "start": self.now} | cols)
+        except Exception:                                     # a value that doesn't fit: nobody was added
+            self.remove(h)
+            self.dropped -= m - take
+            raise
         return i if n is None else h
 
     def remove(self, h):
         """Frees the handles; a later add() may give the same numbers again."""
-        h = np.unique(h)
+        h = np.array([h]) if np.ndim(h) == 0 else np.unique(self._handles(h))
         h = h[h != self.capacity]
         if not len(h):
             return
@@ -350,9 +377,16 @@ class Actors:
             raise KeyError(f"no such actor among {h}")
         self.live[h] = False
         self.host[C_CLIP, h] = -1
-        self._touch(C_CLIP, h[0], h[-1])
+        self._touch(C_CLIP, int(h[0]), int(h[-1]))
         self.free[self.nfree:self.nfree + len(h)] = h[::-1]
         self.nfree += len(h)
+
+    @staticmethod
+    def _handles(h):
+        h = np.asarray(h)
+        if h.dtype == bool:                                   # (as numbers it would mean the actors 0 and 1)
+            raise TypeError("actors are chosen by handles, not by a mask: use handles[mask]")
+        return h.astype(np.intp, copy=False)
 
     def clear(self):
         self.remove(np.flatnonzero(self.live[:-1]))
@@ -362,12 +396,15 @@ class Actors:
             if c not in C and c not in ("tint", "scale", "z") or c == "order":
                 raise TypeError(f"actors have no {c!r}")
         v = cols.get("clip")
+        if v is None:
+            return
         if isinstance(v, str):
-            cols["clip"] = self.clip(v)
-        elif isinstance(v, (list, tuple)) or getattr(v, "dtype", np.dtype(int)).kind == "U":
-            cols["clip"] = np.array([self.clip(c) if isinstance(c, str) else c for c in v])
-        if v is not None and not (np.min(cols["clip"], initial=0) >= 0 and np.max(cols["clip"], initial=0) < len(self.names)):
-            raise KeyError(f"no clip number {np.max(cols['clip'])}")
+            v = cols["clip"] = self.clip(v)
+        elif isinstance(v, (list, tuple)) or getattr(v, "dtype", np.dtype(int)).kind in "UO":
+            v = cols["clip"] = np.array([self.clip(c) if isinstance(c, str) else c for c in v])
+        lo, hi = (v, v) if type(v) is int else (np.min(v, initial=0), np.max(v, initial=0))
+        if lo < 0 or hi >= len(self.names):
+            raise KeyError(f"no clip number {lo if lo < 0 else hi}")
 
     def set(self, h, **cols):
         """Changes columns of one actor (a handle) or many (an array of handles; values: arrays, or one for all)."""
@@ -375,7 +412,7 @@ class Actors:
             h = lo = hi = int(h)
             ok = 0 <= h <= self.capacity and self.live[h]
         else:
-            h = np.asarray(h, np.intp)
+            h = self._handles(h)
             if not len(h):
                 return
             lo, hi = int(h.min()), int(h.max())
@@ -383,6 +420,9 @@ class Actors:
         if not ok:
             raise KeyError(f"no such actor among {h}")
         self._check(cols)
+        self._put(h, lo, hi, cols)
+
+    def _put(self, h, lo, hi, cols):
         for c, v in cols.items():
             if c == "tint":
                 v = np.asarray(v, F32)
@@ -394,10 +434,10 @@ class Actors:
                     self.host[q, h] = s
                     self._touch(q, lo, hi)
             elif c == "z":
-                old = self.z[h]
                 self.z[h] = v
-                if not self.unsorted:
-                    self.unsorted = not np.array_equal(old, self.z[h])
+                key = _rank_key(self.z[h], self.born[h])
+                self.unsorted = self.unsorted or bool(np.any(key != self.key[h]))
+                self.key[h] = key
             else:
                 if c in TIMES:
                     self.time[c][h] = v
@@ -421,23 +461,39 @@ class Actors:
 
     def _touch(self, c, lo, hi):
         if lo < self.lo[c]:
-            self.lo[c] = int(lo)
+            self.lo[c] = lo
         if hi >= self.hi[c]:
-            self.hi[c] = int(hi) + 1
+            self.hi[c] = hi + 1
 
     # ── drawing ──
     def _sort(self):
-        i = np.flatnonzero(self.live[:-1])
-        z = (self.z[i] + F32(0)).view(np.int32).astype(np.int64)  # a float's bits, in the order of the numbers (+0: −0 is 0)
-        z ^= (z >> 31) & 0x7FFFFFFF
-        if self.births > 2 ** 31:                             # one key for both, so one quick sort is enough
+        """Ranks by (z, born). Whoever kept both keeps their place, and a few newcomers are slipped in between: most frames
+        only see somebody come or go, and that needs no new sort."""
+        if self.births > 2 ** 31:                             # one key for both, so there must be room for each
+            i = np.flatnonzero(self.live[:-1])
             self.born[i[np.argsort(self.born[i])]] = np.arange(len(i))
             self.births = len(i)
-        i = i[np.argsort((z << 32) | self.born[i])]
-        self.n = len(i)
-        if self.n:
-            self.host[C_ORDER, :self.n] = i
-            self._touch(C_ORDER, 0, self.n - 1)
+            self.key[i] = _rank_key(self.z[i], self.born[i])
+        key, was = self.key, self.ranked
+        alive = self.live[was]
+        was, keys = was[alive], self.keys[alive]
+        same = key[was] == keys
+        rank, keys, moved = was[same], keys[same], was[~same]
+        new = self.live.copy()
+        new[-1] = new[was] = False
+        new = np.concatenate([moved, np.flatnonzero(new)])    # (in their old order: see _argsort)
+        new = new[_argsort(key[new])]
+        if len(new) * 8 < len(rank):
+            at = np.searchsorted(keys, key[new])
+            rank, keys = np.insert(rank, at, new), np.insert(keys, at, key[new])
+        elif len(new):
+            rank = np.concatenate([rank, new])
+            rank = rank[_argsort(key[rank])]
+            keys = key[rank]
+        self.ranked, self.keys = rank, keys
+        if len(rank):
+            self.host[C_ORDER, :len(rank)] = rank
+            self._touch(C_ORDER, 0, len(rank) - 1)
         self.unsorted = False
 
     def _times(self, t):
@@ -476,38 +532,42 @@ class Actors:
             self.host[C[c], s] = np.maximum(at - self.epoch, -1e6)
 
     def _send(self):
-        """Copies the changed columns, neighbours in one go."""
-        S, runs = self.capacity + 1, []
-        for c in range(len(COLS)):
-            if self.lo[c] < self.hi[c]:
-                a, b = c * S + self.lo[c], c * S + self.hi[c]
-                if runs and a - runs[-1][1] <= BRIDGE:
-                    runs[-1][1] = b
-                else:
-                    runs.append([a, b])
-                self.lo[c], self.hi[c] = S, 0
-        self.sent = sum(b - a for a, b in runs)
-        for a, b in runs:
-            wp.copy(self.flat, self.staged, a, a, b - a)
+        """Sends each group of columns that changed: one block, from its beginning to its last change."""
+        S = self.capacity + 1
+        self.sent = 0
+        for a, b, block, view in self.blocks:
+            c = b - 1
+            while c >= a and self.hi[c] == 0:
+                c -= 1
+            if c >= a:
+                n = (c - a) * S + self.hi[c]
+                upload(self, view, block, n)
+                self.sent += n
+                self.lo[a:b], self.hi[a:b] = [S] * (b - a), [0] * (b - a)
 
     def flush(self, gbuffer, camera=(0, 0), t=0.0, wind=None):
-        """Draws all actors as they are at time t. Once a frame. camera: the world position of the canvas's top left corner."""
-        g = gbuffer.g
+        """Draws all actors as they are at time t (s). camera: the world position of the canvas's top left corner.
+        wind: a Wind or a WindState. May be called again with another camera or GBuffer of the same device."""
+        g, self.now = gbuffer.g, float(t)
         if self.dev is None:
             d = self.dev = gbuffer.dev
             self.cols = wp.array(self.host, dtype=float, device=d)
-            self.flat = self.cols.flatten()
-            self.staged = wp.array(self.host.reshape(-1), dtype=float, device="cpu", copy=False)
+            flat, S = self.cols.flatten(), self.capacity + 1
+            self.blocks = [(a, b, self.host[a:b].reshape(-1), flat[a * S:b * S]) for a, b in zip(GROUPS, GROUPS[1:])]
             self.geo = wp.zeros(self.capacity, dtype=vec16, device=d)
             self.look = wp.zeros(self.capacity, dtype=vec12, device=d)
             self.words = -(-self.capacity // 32)
             self.sums = -(-self.words // 32)
-            self.tiles = None
+            self.tiles, self.canvases = None, {}
             self.calm = WindState()
         tiles = (-(-gbuffer.W // TILE), -(-gbuffer.H // TILE))
         if tiles != self.tiles:
             self.tiles, self.count = tiles, tiles[0] * tiles[1]
-            self.bits = wp.zeros(self.count * (self.words + self.sums), dtype=wp.uint32, device=self.dev)
+            if tiles not in self.canvases:                    # (one set of bits per size: two canvases may take turns)
+                if len(self.canvases) >= 4:
+                    self.canvases.clear()
+                self.canvases[tiles] = wp.zeros(self.count * (self.words + self.sums), dtype=wp.uint32, device=self.dev)
+            self.bits = self.canvases[tiles]
         if self.version != self.sheet.version:
             self._tables()
         if self.unsorted:
@@ -521,7 +581,7 @@ class Actors:
         d, tw = self.dev, tiles[0]
         launch(self, k_unmark, dim=self.bits.size, device=d, inputs=[self.bits])
         launch(self, k_place, dim=self.capacity, device=d,
-               inputs=[self.cols, self.n, self.d_clips, self.d_frames, float(t - self.epoch), camera,
+               inputs=[self.cols, len(self.ranked), self.d_clips, self.d_frames, float(t - self.epoch), camera,
                        self.calm if state is None else state, int(state is not None), gbuffer.W, gbuffer.H, tw, self.words,
                        self.sums, self.geo, self.look, self.bits])
         colour, matter, glow = self.atlases
@@ -531,7 +591,7 @@ class Actors:
 
     def crowded(self):
         """The most actors any tile had in the last flush (a readback, for tuning; there is no limit)."""
-        if self.dev is None:
+        if self.dev is None or not len(self):
             return 0
         b = self.bits.numpy().reshape(self.count, -1)[:, self.sums:]
         return int(np.unpackbits(b.copy().view(np.uint8), axis=1).sum(1).max())

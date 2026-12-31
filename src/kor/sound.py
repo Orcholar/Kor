@@ -3,7 +3,8 @@
 `Mixer` plays short `Sound`s at once (voices with gain, pan and pitch) and crossfades between music *decks*. A deck is a
 kor.audio.Engine: it renders ahead on its own thread and the mixer pulls from it, so don't call its start_output().
 `RemoteComposer` runs a composer in another process. Synthesis is CPU-heavy and holds the GIL, which would cost a game
-frames; Engine can't tell the difference (it only calls next_bar and restart_at)."""
+frames; Engine can't tell the difference (it only calls next_bar and restart_at). The sound comes back through shared
+memory: numpy copies that without the GIL, while unpickling a bar would hold up the game for half a millisecond."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import multiprocessing
 import os
 import threading
 import time
+from multiprocessing.shared_memory import SharedMemory
 
 import numpy as np
 
@@ -93,16 +95,18 @@ class Mixer:
 
     # ── output ──
     def pull(self, n):
+        # runs ~40–100 times a second beside the game, holding the GIL: numbers where nothing glides, no spare arrays
         out = np.zeros((n, 2), F32)
         with self.lock:
             for v in self.voices:
                 data, p, gl, gr = v
                 k = min(n, len(data) - p)
-                out[:k, 0] += data[p:p + k, 0] * gl
-                out[:k, 1] += data[p:p + k, 1] * gr
+                out[:k] += data[p:p + k] * np.array((gl, gr), F32)
                 v[1] = p + k
-            self.voices = [v for v in self.voices if v[1] < len(v[0])]
-            out *= self._volume(0, self.sfx, n)
+            sfx = self._volume(0, self.sfx, n)
+            if self.voices:
+                self.voices = [v for v in self.voices if v[1] < len(v[0])]
+                out *= sfx
             music = self._volume(1, self.music, n)
             for d in self.decks.values():
                 if d.gain == 0.0 and d.target == 0.0:
@@ -111,12 +115,14 @@ class Mixer:
                     continue                                  # still composing: come in once there is music
                 step = d.rate * n / SR
                 g1 = min(d.target, d.gain + step) if d.target > d.gain else max(d.target, d.gain - step)
-                env = np.linspace(d.gain, g1, n, dtype=F32)[:, None]
-                out += d.engine.pull(n) * env * music
+                x = d.engine.pull(n)
+                x *= F32(g1) if g1 == d.gain else np.linspace(d.gain, g1, n, dtype=F32)[:, None]
+                x *= music
+                out += x
                 d.gain = g1
         # transparent up to ±0.7, then a soft knee that never passes ±1
-        over = np.abs(out) > 0.7
-        if over.any():
+        if out.max(initial=0.0) > 0.7 or out.min(initial=0.0) < -0.7:
+            over = np.abs(out) > 0.7
             x = out[over]
             out[over] = np.sign(x) * (0.7 + 0.3 * np.tanh((np.abs(x) - 0.7) / 0.3))
         return out
@@ -184,12 +190,37 @@ def _composer(seed, style):
     return Composer(np.random.default_rng(seed), style)
 
 
+def _give_way():
+    """This process has seconds to spare, the game's next frame has not: let it wait when both want a core."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            k = ctypes.WinDLL("kernel32")
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x4000)     # BELOW_NORMAL_PRIORITY_CLASS
+        else:
+            os.nice(5)
+    except (OSError, AttributeError):
+        pass
+
+
 def _serve(conn, factory, args):
     try:
-        c = factory(*args)
+        _give_way()
+        c, block = factory(*args), None
         while True:
             name, a = conn.recv()
-            conn.send(getattr(c, name)(*a))
+            r = getattr(c, name)(*a)
+            if name == "next_bar":                            # the sound goes into shared memory, the rest through the pipe
+                audio, info = np.asarray(r[0], F32), r[1]
+                if block is None or block.size < audio.nbytes:
+                    new = SharedMemory(create=True, size=audio.nbytes * 3 // 2 + 1)    # the game's side removes it
+                    if block is not None:
+                        block.close()
+                    block = new
+                np.ndarray(audio.shape, F32, block.buf)[:] = audio
+                r = (block.name, audio.shape), info
+            conn.send(r)
     except (EOFError, OSError, KeyboardInterrupt):            # the game closed the pipe or is gone
         pass
 
@@ -206,6 +237,7 @@ class RemoteComposer:
                                 daemon=True)
         self.proc.start()
         child.close()
+        self.block = None                                     # the shared memory the last bar came in
         self.pos = 0
 
     def _call(self, name, *a):
@@ -214,7 +246,11 @@ class RemoteComposer:
 
     def next_bar(self):
         try:
-            audio, info = self._call("next_bar")
+            (name, shape), info = self._call("next_bar")
+            if self.block is None or self.block.name != name:
+                self._drop_block()
+                self.block = SharedMemory(name)
+            audio = np.ndarray(shape, F32, self.block.buf).copy()     # it is ours until we ask for the next one
         except (EOFError, OSError):                           # closed, or the process died: silence, not a crash
             audio, info = np.zeros((SR, 2), F32), {"start": self.pos, "length": SR}
         self.pos = info["start"] + info["length"]
@@ -227,7 +263,17 @@ class RemoteComposer:
         except (EOFError, OSError):
             pass
 
+    def _drop_block(self):
+        if self.block is not None:
+            self.block.close()
+            self.block.unlink()
+            self.block = None
+
     def close(self):
         self.proc.terminate()
         self.proc.join(1)
         self.conn.close()
+        try:
+            self._drop_block()
+        except BufferError:                                   # the engine's thread is copying from it right now
+            pass

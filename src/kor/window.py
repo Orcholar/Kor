@@ -68,8 +68,10 @@ class PixelBuffer:
         """fn(pix) fills the buffer."""
         if self.reg is not None:
             pix = self.reg.map(dtype=wp.uint32, shape=(self.n,))
-            fn(pix)
-            self.reg.unmap()
+            try:
+                fn(pix)
+            finally:
+                self.reg.unmap()                              # (closing the window with it mapped crashes the driver)
         else:
             fn(self.host)
             data = self.host.numpy()

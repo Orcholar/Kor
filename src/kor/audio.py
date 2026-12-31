@@ -113,7 +113,7 @@ class Engine:
                     self.queued += len(audio)
                 self.tl.add(info)
             else:
-                time.sleep(0.03)
+                time.sleep(0.1)             # (each look takes the GIL from the render loop for a moment)
 
     def ready(self):
         return self.queued > SR
@@ -139,7 +139,8 @@ class Engine:
             self.queued -= got
             self.played += got
             vol = self.volume
-        out *= vol
+        if vol != 1.0:
+            out *= vol
         return out
 
     def position(self):

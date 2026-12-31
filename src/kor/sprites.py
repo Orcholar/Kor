@@ -17,7 +17,7 @@ import numpy as np
 import warp as wp
 
 from .gbuffer import to_linear
-from .launch import launch
+from .launch import launch, upload
 from .util import F32
 
 TILE = 16
@@ -111,7 +111,7 @@ def _blur(a, r):
     return a
 
 
-def auto_normal(rgba, bevel=1.0, detail=0.35):
+def auto_normal(rgba, bevel=1.0, detail=1.0):
     """Normals (h, w, 2) guessed from the drawing: round at the outline (`bevel`), and where it is painted brighter than
     around it, raised (`detail`). Blurs of several sizes, so that a thin arm is as round as a broad trunk is at its edge."""
     a = np.asarray(rgba, F32) / 255
@@ -119,11 +119,10 @@ def auto_normal(rgba, bevel=1.0, detail=0.35):
     lum = np.pad(a[..., :3] @ np.array([0.3, 0.59, 0.11], F32), 1)
     n = np.zeros((*m.shape, 2), F32)
     slope = lambda h: np.stack([np.gradient(h, axis=1), np.gradient(h, axis=0)], -1)
-    for r, w in ((1, 1.0), (2, 1.0), (4, 0.8)):
+    for r, w in ((1, 1.0), (2, 1.0), (4, 0.8), (8, 1.0)):
         n -= bevel * w * slope(_blur(_blur(m, r), r))
-    near = _blur(m, 1)
-    lum = np.where(m > 0, lum, _blur(lum * m, 1) / np.maximum(near, 1e-3))     # else the outline counts as a dark ditch
-    n -= detail * slope(_blur(lum, 1)) * 2
+    lum = _blur(lum * m, 1) / np.maximum(_blur(m, 1), 1e-3)   # (the mean of what is painted: nothing isn't a dark ditch)
+    n -= detail * slope(lum) * 2
     ln = np.linalg.norm(n, axis=-1, keepdims=True)
     n *= np.tanh(ln * 1.6) * 0.95 / np.maximum(ln, 1e-6)      # never quite edge-on: something of it still faces the viewer
     return (n * (m[..., None] > 0))[1:-1, 1:-1]
@@ -145,8 +144,9 @@ class Sheet:
     def add(self, name, rgba, origin=None, normal=None, glow=None, gloss=0.0, solid=None, glow_strength=1.0):
         """rgba: (h, w, 4) uint8. origin defaults to bottom centre (feet). The rest is for kor.actors:
         normal: (h, w, 2) float, x right, y down, length ≤ 1, (0, 0) = towards the viewer; or an RGBA8 normal map with green
-        up, as drawing programs save it; or "auto": guessed by auto_normal().
+        up, as drawing programs save it; or "auto": guessed by auto_normal() (call it yourself for more or less of it).
         glow: the light it gives off, RGBA8; or a bool mask (h, w): these pixels glow in their own colour. × glow_strength.
+        Only seen where the picture itself is not transparent.
         gloss, solid: 0 … 1, a number or (h, w) values: matt … wet or metal; how much light one pixel stops (None: none)."""
         if self.atlas is not None:
             raise RuntimeError("the sheet is already built")
@@ -209,7 +209,8 @@ class Sheet:
     def build(self, dev):
         self.atlas = wp.array(self.pack().astype(F32) / 255, dtype=wp.vec4, device=dev)
         self.version += 1
-        self._surfaces = None
+        self._surfaces = None                                 # (made on first use, from what is in the atlas now)
+        self._built = [(self.regions[name], a, self.stuff[name]) for name, (a, _) in self.pending.items()]
         return self
 
     def surfaces(self):
@@ -218,12 +219,10 @@ class Sheet:
         if self._surfaces is None:
             colour = np.zeros((*self.size, 4), F32)
             matter = glow = None
-            for name, (a, _) in self.pending.items():
-                r = self.regions[name]
+            for r, a, (n, g, strength, gloss, solid) in self._built:
                 at = np.s_[r.v:r.v + r.h, r.u:r.u + r.w]
                 rgb = to_linear(a[..., :3] / F32(255))
                 colour[at] = np.dstack([rgb, a[..., 3] / F32(255)])
-                n, g, strength, gloss, solid = self.stuff[name]
                 if n is not None or np.any(gloss) or np.any(solid):
                     matter = np.zeros_like(colour) if matter is None else matter
                     matter[at][..., :2] = 0 if n is None else n
@@ -301,7 +300,7 @@ class SpriteBatch:
         if not n:
             return
         self.host[:n] = self.rows
-        wp.copy(self.inst, wp.array(self.host, dtype=vec20, device="cpu", copy=False), count=n)
+        upload(self, self.inst, self.host, n)
         launch(self, k_bin, dim=self.tw * self.th, device=canvas.dev,
                inputs=[self.inst, n, self.count, self.items, self.tw])
         launch(self, k_sprites, dim=(canvas.H, canvas.W), device=canvas.dev,

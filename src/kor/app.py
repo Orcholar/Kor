@@ -7,11 +7,15 @@
 
     App("my game", canvas=(480, 270)).run(MyGame())
 
+On an NVIDIA card a frame's kernels go out together as one CUDA graph when draw() is done (kor.launch.FrameGraph): draw with
+launch() and upload(); what Warp does by itself (assign, copy, numpy …) still works, but splits the frame when it has to.
+
 App.headless(game, ticks) runs the same loop without a window, clock or sound, for tests and screenshots.
 kor.window.run() remains the loop for shows (scenes that follow the music, in the character looks)."""
 
 from __future__ import annotations
 
+import gc
 import sys
 import time
 import warnings
@@ -20,6 +24,7 @@ import warp as wp
 
 from .canvas import Canvas
 from .input import Input
+from .launch import FrameGraph
 from .pads import Pads
 from .sound import Mixer
 
@@ -69,11 +74,14 @@ def key_name(symbol_string):
 
 
 class App:
-    def __init__(self, title="kor", canvas=(480, 270), window=(1440, 810), hz=60, dev=None, mixer=None):
+    def __init__(self, title="kor", canvas=(480, 270), window=(1440, 810), hz=60, dev=None, mixer=None, graphs=True):
+        """canvas: its size, or anything with W, H, dev, present(pix, w, h) and image(), which draw() is then given.
+        graphs=False: every kernel is launched by itself (slower; to rule the graph out when something looks wrong)."""
         wp.config.quiet = True
         wp.init()
         self.title, self.window = title, window
-        self.canvas = Canvas(*canvas, dev=dev)
+        self.canvas = Canvas(*canvas, dev=dev) if isinstance(canvas, (tuple, list)) else canvas
+        self.graph = FrameGraph(self.canvas.dev, graphs)
         self.input = Input()
         self.pads = Pads(self.input)
         self.mixer = mixer or Mixer()
@@ -94,6 +102,12 @@ class App:
         game.update(self.clock.dt)
         self.input.end_tick()
         self.ticks += 1
+
+    def picture(self, game, alpha, pix, w, h):
+        """Draw a frame and scale it to w×h into `pix`, in one submission. `pix` must stay mapped until this returns."""
+        with self.graph:
+            game.draw(self.canvas, alpha)
+            self.canvas.present(pix, w, h)
 
     def headless(self, game, ticks, script=None, draw=True):
         """load() once, then `ticks` ticks; script(app, tick) feeds input before each. Draws the last state."""
@@ -132,13 +146,13 @@ class App:
                                            pyglet.window.mouse.MIDDLE: "mouse_middle"}
         handled = pyglet.event.EVENT_HANDLED                  # pyglet's own on_key_press closes the window on Esc
 
-        def picture():
+        def area():
             fw, fh = win.get_framebuffer_size()
             return fw, max(1, fh - bar.height())
 
         def move(x, y):
             r = win.get_pixel_ratio()
-            x0, y0, w, h = presenter.view(*picture())
+            x0, y0, w, h = presenter.view(*area())
             inp.mouse = ((x * r - x0) * cv.W / w, cv.H - (y * r - y0) * cv.H / h)
             inp.device = "keys"
 
@@ -193,6 +207,8 @@ class App:
             game.app = self
             game.load(self)
             self.mixer.start(silent)
+            gc.collect()
+            gc.freeze()                                       # what load() made stays: the collector needn't walk it again
             t0 = last = fps_t = time.perf_counter()
             fps_n = 0
             while not self.quitting:
@@ -214,11 +230,10 @@ class App:
                     self._tick(game)
                     if self.quitting:
                         break
-                game.draw(cv, self.clock.alpha)
-                fw, fh = picture()
+                fw, fh = area()
                 bw, bh = presenter.view(fw, fh)[2:]
                 buf.ensure(bw * bh)
-                buf.render(lambda pix: cv.present(pix, bw, bh))
+                buf.render(lambda pix: self.picture(game, self.clock.alpha, pix, bw, bh))
                 win.switch_to()
                 win.clear()
                 presenter(fw, fh, buf.id.value, bw, bh)
@@ -233,6 +248,7 @@ class App:
                 if seconds and now - t0 > seconds:
                     break
         finally:
+            gc.unfreeze()
             game.close()
             self.pads.close()
             self.mixer.close()

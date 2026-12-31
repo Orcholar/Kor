@@ -12,7 +12,7 @@ import numpy as np
 import warp as wp
 
 from .gpu import vec8
-from .launch import launch
+from .launch import launch, upload
 from .util import F32
 
 
@@ -108,7 +108,7 @@ class Canvas:
             a = np.zeros((self.MAX_LIGHTS, 8), F32)
             a[:n, :6] = np.asarray(lights, F32)[:n, :6]
             a[:n, 2] = np.maximum(a[:n, 2], 1e-3)
-            self._lights.assign(a)
+            upload(self, self._lights, a, n)
         launch(self, k_light, dim=(self.H, self.W), device=self.dev,
                inputs=[self.color, self.mask, self._lights, n, wp.vec3(*ambient), float(halo), float(bands)])
 
