@@ -28,6 +28,16 @@ base-defence game; keep kor free of app specifics.
 - `window.py` `run(renderer, engine, timeline, title, vsync, present, on_key, hud, …)`: pyglet window, working
   vsync (set on the GL context; pyglet 2.1 ignores it windowed), Windows title bar drawn in GL, zero-copy
   CUDA→GL presentation (`PixelBuffer`, `Presenter`); handles q/Esc, r, space, ↑↓, f, h; `on_key(sym, mod, t, keys)`.
+- The game layer (pixel look), independent of `renderer.py` and `window.run`:
+  - `app.py` `App(title, canvas, window, hz).run(game)` / `.headless(game, ticks, script)`, `Game` (load, update, draw),
+    `Clock`. Fixed timestep; draws once per refresh. Reuses `PixelBuffer`, `Presenter`, `TitleBar` from `window.py`.
+  - `canvas.py` `Canvas(W, H, dev)`: `color` (vec3) + `mask` (how much light acts). Pass order: own kernels → lit sprites
+    → solid particles → `light()` → glow particles / unlit sprites → HUD → `present()`.
+  - `sprites.py` `Sheet`, `SpriteBatch`: sprites are binned into 16×16 tiles in submission order, then blended per pixel
+    (no write races). At most `PER_TILE` (160) per tile and `capacity` per batch: check `.crowded()`, `.dropped`.
+  - `particles.py`, `font.py`, `input.py` (no pyglet import; edges last until a tick has seen them).
+  - `sound.py` `Mixer` owns the only output stream (WASAPI on Windows); music decks are `Engine`s that are pulled, never
+    `start_output()`ed. `RemoteComposer` keeps synthesis off the game's GIL (needs a `__main__` guard).
 - `launch.py` `launch(owner, kernel, dim, inputs, device)`: cached `wp.Launch` per call site, re-packs only changed
   args; `FrameGraph`: a frame's launches as one CUDA graph (params updated via `cuGraphExecKernelNodeSetParams`).
 - `cells.py` (`Atlas`, `k_cells_ascii/blocks/braille`), `raster.py` (`raster_kernel(cw, ch, hcw)` → `k_raster`,
@@ -45,7 +55,13 @@ base-defence game; keep kor free of app specifics.
 - Kernels in one module can call `@wp.func`s from another (verified: `fx`, `cells`, `raster` and claude fm's
   kernels use `kor.gpu`'s funcs).
 
+- The game layer's passes must give the same pixels for the same input (tests compare exact pixels).
+
 ## Verifying changes
+
+`uv run pytest` covers the game layer on Warp's CPU device (~20 s with a cold kernel cache, ~1 s after).
+
+For the show side:
 
 Frame hashes can't prove a refactor output-identical: particle/snow/ember kernels race (a few rows differ run to
 run). Use claude fm's `tools/launch_trace.py record before/ … compare before/ after/`: every launch's kernel,
@@ -59,5 +75,7 @@ size, params and input-array hashes, host scene state and 12 music bars. Expecte
 - Per-kernel GPU time identical to before the split (best of 3: +0.2% / +0.7% total). claude fm's wall-clock
   `--bench` read 5–8% slower in best-of-3 A/B runs in both orders (~0.05 ms/frame, mostly the raster stage's wall
   time while its kernel time is unchanged); not explained — host-side or measurement, worth one profile.
-- Open: `Renderer` still knows the status bar and `LOOKS` (ascii/blocks/braille); a pixel look (sample buffer →
-  window directly) was discussed for the game and isn't built.
+- 2026-12-31, 0.2.0: the game layer above. First game: Emberhold (side-scrolling base defence). RTX 3060 Ti, 480×270 canvas
+  in a 1440×810 window with music and war decks: 353 fps on a 360 Hz screen, frame p50 2.8 / p99 5.1 ms, 0 underruns.
+- Open: `Renderer` still knows the status bar and `LOOKS` (ascii/blocks/braille). (The pixel look for
+  games is separate: `canvas.py`.)

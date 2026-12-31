@@ -227,3 +227,31 @@ def k_snow(out: wp.array2d(dtype=wp.vec3), x: wp.array(dtype=float), y: wp.array
                 if xx < 0:
                     xx = xx + W
                 out[iy, xx] = comp(out[iy, xx], c, 0.3 / float(k))
+
+
+@wp.kernel
+def k_flame(out: wp.array2d(dtype=wp.vec3), cx: float, base: float, w: float, h: float, t: float, seed: int,
+            H: int, W: int, fx: wp.array(dtype=float), fc: wp.array(dtype=wp.vec3), bands: int):
+    """A flame for the pixel look, standing on (cx, base), about w wide and h high: tongues of rising noise in `bands`
+    flat colours. Stateless, so it runs at any frame rate. Launch it over (ceil(1.25 h), ceil(1.5 w)).
+    (The k_fire_* simulation copies values between neighbours, which shows as horizontal streaks at one pixel per
+    sample.)"""
+    i, j = wp.tid()
+    py = int(base) - 1 - i
+    px = int(cx - 0.75 * w) + j
+    if py < 0 or py >= H or px < 0 or px >= W:
+        return
+    v = (float(i) + 0.5) / h                                 # 0 at the base, 1 at the usual tip
+    x = float(px) + 0.5 - cx
+    s = wp.uint32(seed)
+    up = t * 2.6
+    x = x + w * 0.16 * v * wp.noise(s, wp.vec2(t * 1.7, v * 1.5 - up * 0.5))
+    n = wp.noise(s + wp.uint32(1), wp.vec2(x / w * 4.5, v * 3.0 - up))
+    n = n + 0.5 * wp.noise(s + wp.uint32(2), wp.vec2(x / w * 9.0, v * 6.0 - up * 1.7))
+    half = w * 0.5 * wp.sqrt(wp.clamp(1.15 - v, 0.0, 1.0)) * (0.82 + 0.35 * wp.min(v * 5.0, 1.0))
+    d = x / wp.max(half, 0.5)
+    heat = (1.0 - d * d) * (1.25 - v) + n * (0.35 + 0.9 * v) - 0.12
+    if heat <= 0.12:
+        return
+    q = wp.min(wp.floor(heat * float(bands)) + 1.0, float(bands)) / float(bands)
+    out[py, px] = ramp(fx, fc, q)

@@ -1,6 +1,6 @@
 [project]
 name = "kor"
-version = "0.1.0"
+version = "0.2.0"
 description = "A GPU engine for living 2-D scenes with generative music: NVIDIA Warp kernels, a character-cell look, OpenGL presentation"
 readme = "README.md"
 authors = [
@@ -14,6 +14,9 @@ dependencies = [
     "pillow>=10",
     "sounddevice>=0.4",
 ]
+
+[dependency-groups]
+dev = ["pytest>=8"]
 
 [build-system]
 requires = ["uv_build>=0.12.3,<0.13.0"]

@@ -1,6 +1,6 @@
 # kor
 
-A GPU engine for living 2-D scenes with generative music. Scenes are drawn every frame by
+A GPU engine for 2-D games and living scenes, with generative music. Scenes are drawn every frame by
 [NVIDIA Warp](https://nvidia.github.io/warp/) kernels into a sample buffer, turned into character cells
 (ascii, blocks or braille), rasterised with a glyph atlas and written by CUDA straight into an OpenGL buffer.
 A music engine composes and synthesises in real time, and the visuals follow it (beats, notes, chord changes).
@@ -36,7 +36,35 @@ the arguments that changed; in the window a frame's launches are submitted as on
 | `kor.gpu`, `kor.fx` | Warp helpers; effects: fire simulation, smoke, embers, reflection, fog, weather particles |
 | `kor.cells`, `kor.raster`, `kor.glyphs`, `kor.util` | the cell and raster stages, glyph tables, colour and noise helpers |
 
-## Using it
+## Games: the pixel look
+
+For games the same kernels draw into a small canvas (480×270, say) that is scaled to the window with even pixels.
+Each frame runs your own kernels, then sprite batches, particles, lights and an unlit HUD batch.
+
+```python
+from kor.app import App, Game
+
+class MyGame(Game):
+    def load(self, app): ...            # build a Sheet, bind keys: app.input.bind("jump", "space")
+    def update(self, dt): ...           # one tick of 1/60 s, whatever the display's refresh rate
+    def draw(self, canvas, alpha): ...  # alpha: how far between the last two ticks
+
+App("my game").run(MyGame())
+```
+
+| module | what it holds |
+| --- | --- |
+| `kor.app` | `App` (window, loop, F11), `Game`; `App.headless()` runs ticks without a window, for tests |
+| `kor.canvas` | `Canvas`: colour + light mask, `light()`, `present()`, `image()` |
+| `kor.sprites` | `Sheet` (packs an atlas), `SpriteBatch` (ordered, alpha, tint, flash, flip, rotate, scale) |
+| `kor.particles`, `kor.font` | `Particles` (solid or glowing), a 5×7 font and `text()` |
+| `kor.input` | `Input`: actions with `down`, `pressed`, `released`, `axis` |
+| `kor.sound` | `Mixer`: effects over crossfading music decks; `RemoteComposer`: music from another process |
+
+`examples/hello_pixels.py` is a complete small game: `uv run python examples/hello_pixels.py`.
+Tests need no GPU, window or sound card: `uv run pytest`.
+
+## Using it: shows
 
 An app provides a *show*: the object that owns the scenes. The renderer asks it for each frame's context and
 draws `show.scene` (and `show.prev` during a dissolve).
