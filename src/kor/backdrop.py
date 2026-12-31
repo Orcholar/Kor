@@ -1,4 +1,5 @@
-"""What a scene has besides sprites, computed for each frame: the sky, land as height lines, fire and its smoke.
+"""What a scene has besides sprites, computed for each frame: the sky, land as height lines, fire and its
+smoke, rain.
 
 Everything here writes surfaces (kor.gbuffer) and is launched at the canvas's size. Colours are linear light: to_linear()
 turns drawn ones into them."""
@@ -318,3 +319,36 @@ class Fires:
 
 
 CALM = WindState()
+
+
+# ── rain ──
+@wp.kernel
+def k_rain(g: Surface, amount: float, slant: float, t: float, camera: wp.vec2, line: float):
+    """Streaks in three depths; the near ones are longer, faster and fewer."""
+    y, x = wp.tid()
+    if amount <= 0.0 or float(y) >= line:
+        return
+    for k in range(3):
+        near = 1.0 + 0.6 * float(k)
+        size = 34.0 * near                                    # one drop per column in this many rows
+        col = int(wp.floor(float(x) + camera[0] * (0.4 + 0.3 * float(k)) - slant * float(y)))
+        u = float(y) - t * 330.0 * near + 997.0 * _rand(col, 31 + k)
+        n = int(wp.floor(u / size))
+        if _rand(col + 53 * n, 57 + k) > amount * 0.22:
+            continue
+        v = u - float(n) * size
+        if v < 5.0 * near:
+            put_surface(g, y, x, wp.vec3(0.75, 0.8, 0.85), 0.10 + 0.07 * float(k), 1.0, wp.vec2(0.0, 0.0), 0.0,
+                        wp.vec3(0.0, 0.0, 0.0), 0.0, 0.0)
+
+
+class Rain:
+    """draw(gbuffer, amount 0 … 1, …): it falls the way the wind blows, down to the row `line`."""
+
+    def draw(self, gbuffer, amount, camera=(0, 0), wind=None, t=0.0, line=1e9):
+        if amount <= 0:
+            return
+        s = wind.state if wind is not None else CALM          # (the mean wind: a gust would bend all streaks at once)
+        launch(self, k_rain, dim=(gbuffer.H, gbuffer.W), device=gbuffer.dev,
+               inputs=[gbuffer.g, float(amount), float(0.5 * s.steady + 0.2 * s.gust), float(t % 600.0),
+                       wp.vec2(float(math.floor(camera[0] + 0.5)), 0.0), float(line)])

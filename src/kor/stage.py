@@ -21,7 +21,7 @@ import math
 import numpy as np
 import warp as wp
 
-from .backdrop import SkyDome
+from .backdrop import Rain, SkyDome
 from .finish import Finish, Look, Overlay
 from .gbuffer import GBuffer
 from .light import LightField
@@ -40,7 +40,7 @@ class Stage:
         self.look, self.water = Look(), None         # replace them at any time; Look.mix() goes from one to another
         self.sky_light = (0.0, 0.0, 0.0)             # what falls from above; sky() sets it
         self.camera, self.t = (0.0, 0.0), 0.0
-        self._dome, self._solved = SkyDome(), False
+        self._dome, self._rain, self._solved = SkyDome(), Rain(), False
 
     # ── drawing, from the back to the front ──
     def begin(self, camera=(0.0, 0.0), t=0.0, color=None):
@@ -67,6 +67,10 @@ class Stage:
 
     def fires(self, fires, parallax=1.0):
         fires.draw(self.g, self.light, self._cam(parallax), self.wind, self.t)
+
+    def rain(self, amount):
+        """0 … 1; it falls before everything drawn so far, and ends at the water."""
+        self._rain.draw(self.g, amount, self.camera, self.wind, self.t, self.water.y if self.water else self.H)
 
     def lamp(self, x, y, radius, color, parallax=1.0):
         """A light at a world position whose source isn't drawn; this frame only."""
