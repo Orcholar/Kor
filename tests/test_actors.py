@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from kor.actors import EPOCH, Actors
+from kor.actors import EPOCH, ActorBatch, Actors
 from kor.anim import Clip
 from kor.canvas import Canvas
 from kor.gbuffer import GBuffer, to_linear
@@ -436,3 +436,48 @@ def test_what_was_replaced_is_seen_after_the_next_build_only(g):
     assert where(draw(a, g), (1, 0, 0)) == (6, 6, 10, 10)
     s.build("cpu")
     assert where(draw(a, g), (0, 1, 0)) == (6, 6, 9, 11)
+
+
+# ── told anew every frame ──
+def test_a_batch_draws_what_actors_draw_in_the_order_given(g, rich):
+    rng = np.random.default_rng(5)
+    b, wind = ActorBatch(rich, 40), Wind(0.6)
+    for n in (30, 7, 0, 40):                                   # fewer than last time: the rest must be gone
+        a = Actors(rich, 40)
+        b.begin()
+        for _ in range(n):
+            clip, (x, y) = f"p{rng.integers(6)}", rng.uniform(0, 60, 2)
+            look = dict(flip=bool(rng.random() < 0.5), angle=float(rng.choice([0, 0.7])), alpha=float(rng.uniform(0.3, 1)),
+                        flash=float(rng.choice([0, 0.5])), tint=tuple(rng.uniform(0.2, 1, 3)), lit=float(rng.random()),
+                        far=float(rng.random()), sway=3.0, glow=0.5, scale=float(rng.choice([1, 1.5])))
+            a.add(clip, x, y, **look)
+            b.draw(clip, x, y, **look)
+        want, got = draw(a, g, 3.0, (2, 1), wind), draw(b, g, 3.0, (2, 1), wind)
+        assert all(np.array_equal(want[k], got[k]) for k in FIELDS), n
+
+
+def test_a_batch_grows_and_keeps_time_for_hours(g, sheet):
+    b, h = ActorBatch(sheet, 500, {"blink": (("red", "green"), (0.5, 0.5), True), "once": (("red", "green"), 0.5, False)}), 40000.0
+    for n in (3, 200, 5):
+        b.begin()
+        for i in range(n):
+            b.draw("red", 1000, 0)
+        b.draw("blink", 10, 10, start=h + 0.1)
+        b.draw("once", 30, 10)
+        for t, color in ((0.2, (1, 0, 0)), (0.65, (0, 1, 0)), (1.2, (1, 0, 0))):
+            p = draw(b, g, h + t)["albedo"]
+            assert tuple(p[10, 10]) == color and tuple(p[10, 30]) == (0, 1, 0), (n, t)
+        assert len(b) == n + 2 and b.dropped == 0
+
+
+def test_a_batch_counts_what_it_has_no_room_for(g, sheet):
+    b = ActorBatch(sheet, 3)
+    for _ in range(5):
+        b.draw("red", 0, 0)
+    b.rect(1, 1, 0, 3, (1, 1, 1))                              # nothing
+    draw(b, g)
+    assert b.dropped == 2
+    b.begin()
+    b.rect(10, 10, 5, 3, (0, 1, 0), lit=0.0)
+    p = draw(b, g)
+    assert (p["albedo"][10:13, 10:15] == (0, 1, 0)).all() and (p["lit"] == 0).sum() == 15

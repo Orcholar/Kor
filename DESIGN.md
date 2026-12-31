@@ -38,14 +38,16 @@ Pixels stay crisp (surfaces are read nearest), light is smooth (read bilinearly 
 - `kor.sprites`: `Sheet.add(name, rgba, origin, normal=None, glow=None, gloss=0.0, solid=None, glow_strength=1.0)` keeps working as before without the new
   arguments. `kor.actors`: `Actors(sheet, capacity)`: sprites that live on the GPU and write surfaces: position, velocity
   free; clip + start time (the GPU picks the frame), flip, scale, angle, tint, alpha, flash, sway (how far the wind bends the top), `far`.
+  `ActorBatch(sheet, capacity)`: `begin()`, `draw(clip, x, y, …)`, `rect(…)`: the same looks, immediate, in the order given; sent as one
+  small block (~25 µs a batch + 2 µs an actor), so it starts at 64 and grows by itself. An empty one launches nothing.
 - `kor.anim`: `Clip` (frames with their own durations, loop or once, events at frames), usable by Actors as device tables and by the
   host (`Animator` with states). `kor.assets`: `Assets(folder)` loads .aseprite/.ase, .png, .wav/.ogg by name into a Sheet, clips, sounds;
-  reloads what changed on disk while the game runs. Values in a `name.json` are checked strictly; a sheet made by Assets is held
+  reloads what changed on disk while the game runs. Values in a `name.json` or a folder's `defaults.json` are checked strictly; a sheet made by Assets is held
   weakly, so keep your own reference. Call `poll()` between frames.
 - `kor.backdrop`: `Sky`, `Land`/`Ridge`, `Fires`, `Rain`. `kor.shaders`: `@surface`, `Pass`, `Live`.
 - `kor.stage`: `Stage(W, H, dev)` ties it together and can be given to App as its canvas (W, H, dev, present, image).
 
-The older `Canvas`/`SpriteBatch` look stays as it is: Emberhold and tests depend on exact pixels.
+The older `Canvas`/`SpriteBatch` look stays as it is: tests depend on exact pixels.
 
 ## Rules
 

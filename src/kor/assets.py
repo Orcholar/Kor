@@ -19,6 +19,8 @@ name.json         for either kind of picture, all optional: "origin": [x, y], "n
                   numbers, "durations" (s, one or a list), "loop", "events": {"frame": "name"}, and for a PNG "frame": [w, h] and
                   "count". "clips": {"run": [0, 1, 2]} or {"run": {"frames", "durations", "loop", "events"}}: a new clip, or
                   changes to a tag of that name; events count from the first frame of the clip.
+defaults.json     the same, for all pictures in its folder and the folders below that don't say otherwise: {"normal": "auto"}
+                  gives whatever is drawn there a shape in the light. The nearest one counts.
 
 If several kinds have one name, .aseprite wins over .ase over .png, and .wav over .flac over .ogg.
 
@@ -70,7 +72,7 @@ class Picture:
     """One file, ready for a sheet. sprites: [(name, rgba, origin, extras)]; clips: name → Clip; slices: those of Aseprite."""
 
     def __init__(self, name, files, trim=True):
-        o = _options(files["json"]) if "json" in files else {}
+        o = {k: v for role in ("defaults", "json") if role in files for k, v in _options(files[role]).items()}
         if name == "white":
             raise AssetError('"white" is the sheet\'s own pixel: choose another name')
         ase = files["main"].lower().endswith((".aseprite", ".ase"))
@@ -378,12 +380,14 @@ class Assets:
         disk = [*_walk(self.folder)]
         if disk == self._disk and not self._bad:              # as a rule. The thread mustn't hold the GIL for long
             return []
-        self._disk, found = disk, {}
+        self._disk, found, defaults = disk, {}, {}
         for rel, path, stamp in disk:
             stem, ext = os.path.splitext(rel)
             ext = ext.lower()
             if ext in SOUNDS:
                 found.setdefault(("sound", stem), {})[ext] = path, stamp
+            elif ext == ".json" and stem.rpartition("/")[2] == "defaults":
+                defaults[stem.rpartition("/")[0]] = path, stamp
             elif ext == ".json":
                 found.setdefault(("picture", stem), {})["json"] = path, stamp
             elif ext in PICTURES:
@@ -399,6 +403,11 @@ class Assets:
             if main is None:                                  # a .json or a map without a picture
                 continue
             files = {"main" if r == main else r: f for r, f in files.items() if r == main or r not in kinds}
+            at = key[1]
+            while key[0] == "picture" and at and "defaults" not in files:
+                at = at.rpartition("/")[0]
+                if at in defaults:
+                    files["defaults"] = defaults[at]
             sig = tuple(sorted((r, *f) for r, f in files.items()))
             there.add(key)
             if self._seen.get(key) != sig:

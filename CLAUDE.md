@@ -96,6 +96,8 @@ size, params and input-array hashes, host scene state and 12 music bars. Expecte
   (10,000 actors, 100 lamps, light, water, bloom) 1.0 ms GPU + 0.27 ms Python, the river scene 1.3 + 0.55; the river in a real window
   360 fps, frame p99 3.3 ms. Emberhold's p99 with music: no gain on a quiet machine (~3.4 ms either way), far fewer slow frames
   when the CPU is busy. **Not tried**: saving from Aseprite itself (the reader was checked against files it wrote), other cards.
+- 2027-01-01, 0.5.0: `ActorBatch` and `defaults.json`, made for moving Emberhold's drawing onto `Stage` (one layer of Python-told actors
+  before the flames, one behind). Its loop without a window: ~700 fps at 1920×1080, p99 1.8 ms.
 - `App.pointer(on)` shows or hides the mouse pointer. A stick makes the pad `Input.device` as soon as it moves beyond its dead
   zone; held still it doesn't take it back from the mouse (`MOVED` in `pads.py`), or prompts would flicker.
 - Whole art pixels: the camera moves by them (4 screen pixels at 1080p), as in most pixel-art games. Smooth sub-pixel scrolling

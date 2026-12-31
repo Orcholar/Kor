@@ -243,6 +243,21 @@ def test_the_origin_is_the_pivot_unless_the_json_says_otherwise(tmp_path):
     assert (r.ox, r.oy, r.w) == (0, 0, 4)
 
 
+def test_defaults_hold_for_a_folder_and_those_below(tmp_path):
+    (tmp_path / "trees" / "old").mkdir(parents=True)
+    for name in ("a", "trees/b", "trees/old/c"):
+        Image.fromarray(block(4, 4, RED)).save(tmp_path / f"{name}.png")
+    (tmp_path / "defaults.json").write_text('{"solid": 0.5, "gloss": 0.25}')
+    (tmp_path / "trees/defaults.json").write_text('{"solid": 0.1, "normal": "auto"}')
+    (tmp_path / "trees/old/c.json").write_text('{"solid": 0.9}')
+    a = Assets(tmp_path)
+    extras = lambda n: a.pictures[n].sprites[0][3]
+    assert extras("a") == {"solid": 0.5, "gloss": 0.25} and extras("trees/b") == {"solid": 0.1, "normal": "auto"}
+    assert extras("trees/old/c") == {"solid": 0.9, "normal": "auto"} and set(a.pictures) == {"a", "trees/b", "trees/old/c"}
+    (tmp_path / "trees/defaults.json").write_text('{"solid": 0.25, "origin": [0, 0]}')
+    assert set(a.poll(now=True)) == {"trees/b", "trees/old/c"} and extras("trees/b") == {"solid": 0.25}
+
+
 def test_wrong_files_are_named(art):
     def refused(match):
         with pytest.raises(AssetError, match=match):

@@ -125,11 +125,11 @@ App("my game", canvas=Stage(480, 270)).run(MyGame())
 | module | what it holds |
 | --- | --- |
 | `kor.stage` | `Stage`: the frame, in order; parallax layers, `lamp()`, `rain()`, `overlay` for the HUD |
-| `kor.actors` | `Actors`: up to 100,000 animated sprites that live on the GPU; what doesn't change costs nothing |
+| `kor.actors` | `Actors`: up to 100,000 animated sprites that live on the GPU; what doesn't change costs nothing. `ActorBatch`: a few hundred told anew every frame, for what a game's own state moves |
 | `kor.backdrop` | `Sky`, `Land` (ridges), `Fires` (flame, smoke, light), `Rain` |
 | `kor.light` | `LightField`: 2-D global illumination by radiance cascades, up to hundreds of lamps |
 | `kor.finish` | `Look` (moods to mix: `DAY`, `DUSK`, `NIGHT`, `STORM`), `Water`, `Overlay` |
-| `kor.assets`, `kor.aseprite` | files by name, reloaded while the game runs; layers called normal, glow, gloss and solid are materials |
+| `kor.assets`, `kor.aseprite` | files by name, reloaded while the game runs; layers called normal, glow, gloss and solid are materials; a folder's `defaults.json` speaks for all its pictures |
 | `kor.anim` | `Clip`, state `Machine`s with an `Animator` (or an `AnimatorBlock` for thousands), `Spring`, `Tween` |
 | `kor.shaders` | `@surface`: a Python function as a shader over the canvas; `Live` reloads it when the file is saved |
 | `kor.gbuffer`, `kor.wind` | the surfaces all of them write; the one wind they all ask |

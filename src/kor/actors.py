@@ -9,6 +9,7 @@ bits skips the empty words. No list can overflow, no write races, and three laun
 from __future__ import annotations
 
 import math
+import struct
 
 import numpy as np
 import warp as wp
@@ -34,6 +35,7 @@ C_ORDER, C_X, C_Y, C_VX, C_VY, C_SINCE, C_CLIP, C_START, C_RATE, C_FLIP, C_ALPHA
 DEFAULT = np.array([c in ("rate", "alpha", "glow", "r", "g", "b", "lit", "sx", "sy") for c in COLS], F32)
 TIMES = ("since", "start")                                    # kept as float64 on the host: see _times()
 GROUPS = (C_ORDER, C_X, C_CLIP, C_ALPHA, C_SX, len(COLS))      # where a new block begins: what changes together travels together
+ROW = struct.Struct(f"{len(COLS) - 1}d").pack                 # an actor of an ActorBatch: all columns but the first
 EPOCH = 1024.0                                                # seconds after which times are counted from a new zero
 SLACK = 0.00025                                               # how wrong float32 seconds may be by then: at a tick on which a
                                                               # frame begins, it must show, as kor.anim says, not one tick later
@@ -545,6 +547,14 @@ class Actors:
                 self.sent += n
                 self.lo[a:b], self.hi[a:b] = [S] * (b - a), [0] * (b - a)
 
+    def _ready(self, t):
+        """Brings the device up to date; returns how many there are to draw."""
+        if self.unsorted:
+            self._sort()
+        self._times(t)
+        self._send()
+        return len(self.ranked)
+
     def flush(self, gbuffer, camera=(0, 0), t=0.0, wind=None):
         """Draws all actors as they are at time t (s). camera: the world position of the canvas's top left corner.
         wind: a Wind or a WindState. May be called again with another camera or GBuffer of the same device."""
@@ -570,18 +580,15 @@ class Actors:
             self.bits = self.canvases[tiles]
         if self.version != self.sheet.version:
             self._tables()
-        if self.unsorted:
-            self._sort()
-        self._times(t)
-        self._send()
-        if not len(self):
+        n = self._ready(float(t))
+        if not n:
             return
         camera = wp.vec2(math.floor(camera[0]), math.floor(camera[1]))  # whole pixels, so everything scrolls in step
         state = wind.state if isinstance(wind, Wind) else wind
         d, tw = self.dev, tiles[0]
         launch(self, k_unmark, dim=self.bits.size, device=d, inputs=[self.bits])
         launch(self, k_place, dim=self.capacity, device=d,
-               inputs=[self.cols, len(self.ranked), self.d_clips, self.d_frames, float(t - self.epoch), camera,
+               inputs=[self.cols, n, self.d_clips, self.d_frames, float(t - self.epoch), camera,
                        self.calm if state is None else state, int(state is not None), gbuffer.W, gbuffer.H, tw, self.words,
                        self.sums, self.geo, self.look, self.bits])
         colour, matter, glow = self.atlases
@@ -595,3 +602,68 @@ class Actors:
             return 0
         b = self.bits.numpy().reshape(self.count, -1)[:, self.sums:]
         return int(np.unpackbits(b.copy().view(np.uint8), axis=1).sum(1).max())
+
+
+class ActorBatch(Actors):
+    """Actors told anew every frame, as with a SpriteBatch: begin(), draw() … from the back to the front, then
+    stage.actors(batch). For what the game's own state moves, a few hundred at most (~2 µs of Python each); what stands
+    still or moves by itself belongs in Actors, where it costs nothing. There are no handles: add() and set() aren't for it.
+
+    Beyond `capacity` draw() draws nothing, and counts it in `dropped`."""
+
+    def __init__(self, sheet, capacity=512, clips=None):
+        self.most = max(1, int(capacity))
+        self.rows, self.n = [], 0
+        super().__init__(sheet, min(64, self.most), clips)    # (grows with what is drawn: everything there is, is sent)
+        self._fill()
+
+    def __len__(self):
+        """How many the last flush() drew."""
+        return self.n
+
+    def _fill(self):
+        self.host = np.zeros((len(COLS), self.capacity + 1), F32)
+        self.host[C_ORDER] = np.arange(self.capacity + 1)
+
+    def begin(self):
+        self.rows.clear()
+
+    def draw(self, clip, x, y, *, flip=False, angle=0.0, scale=1.0, tint=(1.0, 1.0, 1.0), alpha=1.0, flash=0.0, lit=1.0, glow=1.0,
+             far=0.0, sway=0.0, start=0.0, rate=1.0):
+        """clip: a clip or an image by name. The rest is described at Actors."""
+        i = self.ids.get(clip)
+        sx, sy = scale if isinstance(scale, tuple) else (scale, scale)
+        r, g, b = tint
+        self.rows.append(ROW(x, y, 0.0, 0.0, 0.0, self.clip(clip) if i is None else i, start, rate, flip, alpha, flash, glow,
+                             r, g, b, lit, sx, sy, angle, sway, far))         # (a fourth of the time a tuple takes until it
+                                                                              # is in an array)
+
+    def rect(self, x, y, w, h, color, alpha=1.0, **look):
+        if w > 0 and h > 0:
+            self.draw("white", x, y, scale=(float(w), float(h)), tint=color, alpha=alpha, **look)
+
+    def flush(self, gbuffer, camera=(0, 0), t=0.0, wind=None):
+        n = min(len(self.rows), self.most)
+        if n > self.capacity:
+            while n > self.capacity:
+                self.capacity = min(2 * self.capacity, self.most)
+            self._fill()
+            self.dev = None                                   # (everything on the device is made anew)
+        super().flush(gbuffer, camera, t, wind)
+
+    def _ready(self, t):
+        n = self.n = min(len(self.rows), self.most)
+        self.dropped += len(self.rows) - n
+        self.epoch = t                                        # times count from this frame
+        if n:
+            a = np.frombuffer(b"".join(self.rows[:n])).reshape(n, -1)
+            self.host[1:, :n] = a.T
+            ago = t - a[:, C_START - 1]
+            if ago.max() > EPOCH:                             # whole rounds don't count, and float32 seconds are coarse by then
+                _, _, total, loop = self.h_clips[a[:, C_CLIP - 1].astype(int)].T
+                rate = a[:, C_RATE - 1]
+                run = np.where(loop > 0, ago * rate % total, np.clip(ago * rate, -1, total + 1))
+                ago = np.where(rate != 0, run / np.where(rate != 0, rate, 1), 0)
+            self.host[C_START, :n] = -ago
+            upload(self, self.cols, self.host)
+        return n
