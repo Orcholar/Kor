@@ -14,11 +14,20 @@ PAD = "pad_"
 _LABELS = {"mouse_left": "Left click", "mouse_right": "Right click", "mouse_middle": "Middle click",
            "escape": "Esc", "pad_l": "L-stick", "pad_r": "R-stick", "pad_ls": "L-stick press",
            "pad_rs": "R-stick press", "pad_up": "D-pad up", "pad_down": "D-pad down", "pad_left": "D-pad left",
-           "pad_right": "D-pad right"}
+           "pad_right": "D-pad right", "pageup": "Page up", "pagedown": "Page down", "capslock": "Caps lock",
+           "numlock": "Num lock", "scrolllock": "Scroll lock", "lalt": "Left Alt", "ralt": "Right Alt",
+           "lwindows": "Left Win", "rwindows": "Right Win",
+           "ampersand": "&", "apostrophe": "'", "asciicircum": "^", "asciitilde": "~", "asterisk": "*", "at": "@",
+           "backslash": "\\", "bar": "|", "braceleft": "{", "braceright": "}", "bracketleft": "[", "bracketright": "]",
+           "colon": ":", "comma": ",", "dollar": "$", "doublequote": '"', "equal": "=", "exclamation": "!", "greater": ">",
+           "less": "<", "minus": "-", "parenleft": "(", "parenright": ")", "percent": "%", "period": ".", "plus": "+",
+           "pound": "#", "question": "?", "quoteleft": "`", "semicolon": ";", "slash": "/", "underscore": "_",
+           "num_add": "Num +", "num_subtract": "Num -", "num_multiply": "Num *", "num_divide": "Num /",
+           "num_decimal": "Num .", "num_separator": "Num ,", "num_equal": "Num ="}
 
 
 def key_label(key):
-    """A key's name for people: 'space' → 'Space', 'pad_lb' → 'LB', 'pad_l_up' → 'L-stick up'."""
+    """A key's name for people: 'space' → 'Space', 'bracketleft' → '[', 'pad_lb' → 'LB', 'pad_l_up' → 'L-stick up'."""
     if key in _LABELS:
         return _LABELS[key]
     if key.startswith(("pad_l_", "pad_r_")):

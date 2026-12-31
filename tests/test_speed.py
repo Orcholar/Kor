@@ -4,6 +4,7 @@ The FrameGraph tests need an NVIDIA card and are skipped without one."""
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -433,6 +434,19 @@ def test_an_exception_in_a_frame_leaves_nothing_waiting():
     assert L._RECORDING is None and out.numpy()[0] == 1.0     # it happened, as it does without a graph
     launch(o, k_set, dim=1, inputs=[out, 2.0], device="cuda:0")
     assert out.numpy()[0] == 2.0
+
+
+@wp.kernel
+def k_fill(out: wp.array(dtype=float), v: float):
+    out[wp.tid()] = v
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="needs a second device")
+def test_one_owner_can_launch_on_two_devices():
+    owner, outs = SimpleNamespace(), {d: wp.zeros(8, dtype=float, device=d) for d in ("cpu", "cuda:0")}
+    for v, d in enumerate(("cpu", "cuda:0", "cpu", "cuda:0"), 1):
+        launch(owner, k_fill, dim=8, inputs=[outs[d], float(v)], device=d)
+        assert (outs[d].numpy() == v).all()
 
 
 @needs_cuda

@@ -36,6 +36,7 @@ def test_labels_follow_the_device_in_use(inp):
     assert inp.label("fire") == "Left click"
     assert [key_label(k) for k in ("a", "escape", "pad_start", "pad_l_up", "pad_up", "pad_lb")] == \
         ["A", "Esc", "Start", "L-stick up", "D-pad up", "LB"]
+    assert [key_label(k) for k in ("bracketright", "minus", "num_4", "num_add", "pageup", "f5")] == ["]", "-", "Num 4", "Num +", "Page up", "F5"]
 
 
 def test_rebind_replaces_one_device_and_swaps_a_taken_key(inp):
@@ -137,6 +138,21 @@ def test_pad_buttons_triggers_and_sticks_are_keys(inp, pad):
     assert inp.down("fire")
     p.send("on_stick_motion", "leftstick", (0.0, 1.0))        # pyglet's up is +1, the canvas's is −1
     assert "pad_l_up" in inp.held and inp.stick("left") == (0, -1)
+
+
+def test_a_moving_stick_makes_the_pad_the_device_in_use_and_a_trembling_one_does_not(inp, pad):
+    p, _ = pad
+    for x in (0.02, 0.05, 0.15):                              # inside the dead zone
+        p.send("on_stick_motion", "rightstick", (x, 0.0))
+    assert inp.device == "keys"
+    p.send("on_stick_motion", "rightstick", (0.3, 0.0))       # long before it is a key
+    assert inp.device == "pad" and not inp.held
+    inp.device = "keys"                                       # the mouse moved; the stick is held, more or less still
+    for x in (0.31, 0.28, 0.33, 0.30):
+        p.send("on_stick_motion", "rightstick", (x, 0.02))
+        assert inp.device == "keys"
+    p.send("on_stick_motion", "rightstick", (0.5, 0.0))
+    assert inp.device == "pad"
 
 
 def test_a_trembling_stick_presses_once(inp, pad):

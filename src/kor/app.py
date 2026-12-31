@@ -89,6 +89,7 @@ class App:
         self.fps = 0.0
         self.quitting = False
         self.want_fullscreen = None                           # set by fullscreen(), applied between frames
+        self.want_pointer = True                              # set by pointer(), likewise
         self.ticks = 0
 
     def quit(self):
@@ -97,6 +98,10 @@ class App:
     def fullscreen(self, on=None):
         """Switch fullscreen on, off, or (None) over."""
         self.want_fullscreen = "toggle" if on is None else bool(on)
+
+    def pointer(self, on=True):
+        """Show or hide the mouse pointer over the window; before run() or at any time."""
+        self.want_pointer = bool(on)
 
     def _tick(self, game):
         game.update(self.clock.dt)
@@ -197,7 +202,7 @@ class App:
                           on_mouse_drag=lambda x, y, dx, dy, b, m: move(x, y),
                           on_activate=lambda: focus(True), on_deactivate=lambda: focus(False))
 
-        times, work = [], []
+        times, work, pointer = [], [], True
         try:
             if pads:
                 try:
@@ -226,6 +231,9 @@ class App:
                         if bar.on and not on:
                             bar.reframe()
                             bar.fit(win._width, win._height)
+                if self.want_pointer != pointer:
+                    pointer = self.want_pointer
+                    win.set_mouse_visible(pointer)
                 for _ in range(self.clock.advance(elapsed)):
                     self._tick(game)
                     if self.quitting:

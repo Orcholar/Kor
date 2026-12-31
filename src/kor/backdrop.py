@@ -70,7 +70,7 @@ def k_sky(g: Surface, s: GSky, drift: float, t: float):
     y, x = wp.tid()
     fx = float(x) + 0.5
     fy = float(y) + 0.5
-    v = wp.clamp(fy / s.horizon, 0.0, 1.0)
+    v = wp.clamp(fy / wp.max(s.horizon, 0.01), 0.0, 1.0)
     c = wp.where(v < 0.6, wp.lerp(s.top, s.mid, v / 0.6), wp.lerp(s.mid, s.low, (v - 0.6) / 0.4))
     # Stars are colour, not emission: single bright pixels would throw visible rays into the light field.
     if s.stars > 0.0:
@@ -145,14 +145,14 @@ vec16 = wp.types.vector(length=16, dtype=float)
 
 
 @wp.kernel
-def k_land(g: Surface, rows: wp.array(dtype=vec16), heights: wp.array(dtype=float), n: int, camera: wp.vec2):
+def k_land(g: Surface, rows: wp.array(dtype=vec16), heights: wp.array(dtype=float), n: int, shift: wp.array(dtype=wp.vec2i)):
     """The first ridge that reaches this high, from the front, is the one seen."""
     y, x = wp.tid()
     for k in range(n):
         r = rows[k]
         size = int(r[1])
-        wx = x + int(wp.floor(camera[0] * r[2] + 0.5))
-        wy = y + int(wp.floor(camera[1] * r[2] + 0.5))
+        wx = x + shift[k][0]
+        wy = y + shift[k][1]
         i = wx % size
         if i < 0:
             i = i + size
@@ -193,14 +193,18 @@ class Land:
             at += len(h)
         self.rows = wp.array(np.array(rows, F32).reshape(-1, 16), dtype=vec16, device=dev)
         self.heights = wp.array(np.concatenate(lines), dtype=float, device=dev)
+        self.shift = wp.zeros(len(rows), dtype=wp.vec2i, device=dev)
 
     def draw(self, gbuffer, camera=(0, 0)):
         if not self.ridges:
             return
-        if self.rows is None:
+        if self.rows is None or self.rows.device != wp.get_device(gbuffer.dev):
             self._build(gbuffer.dev)
+        # Rounded here and not in the kernel: its 32-bit floats now and then round the other way than Stage does for the
+        # actors, and for a frame they would slide a pixel on the ground.
+        upload(self, self.shift, np.array([[math.floor(c * r.parallax + 0.5) for c in camera] for r in reversed(self.ridges)], np.int32))
         launch(self, k_land, dim=(gbuffer.H, gbuffer.W), device=gbuffer.dev,
-               inputs=[gbuffer.g, self.rows, self.heights, len(self.ridges), wp.vec2(float(camera[0]), float(camera[1]))])
+               inputs=[gbuffer.g, self.rows, self.heights, len(self.ridges), self.shift])
 
     def height(self, x, ridge=-1):
         """The row of a ridge's surface at world column x: where to stand."""
@@ -296,7 +300,7 @@ class Fires:
         """light: the LightField that gets the lamps."""
         if not self.n:
             return
-        if self.dev_rows is None:
+        if self.dev_rows is None or self.dev_rows.device != wp.get_device(gbuffer.dev):
             self.dev_rows, self.sent = wp.zeros(len(self.rows), dtype=vec8, device=gbuffer.dev), None
         now = self.rows[:self.n].tobytes()
         if now != self.sent:

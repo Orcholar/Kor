@@ -134,7 +134,7 @@ App("my game", canvas=Stage(480, 270)).run(MyGame())
 | `kor.shaders` | `@surface`: a Python function as a shader over the canvas; `Live` reloads it when the file is saved |
 | `kor.gbuffer`, `kor.wind` | the surfaces all of them write; the one wind they all ask |
 
-`uv run python examples/river.py` is the scene above, to ride through. It takes 1.3 ms of GPU and 0.5 ms of Python time a
+`uv run python examples/river.py` is the scene above, to ride through. It takes 1.3 ms of GPU and 0.55 ms of Python time a
 frame at 1920×1080 on an RTX 3060 Ti, and holds 360 fps there; `tools/bench.py` measures scenes against such a budget.
 [DESIGN.md](DESIGN.md) explains how the parts fit together.
 

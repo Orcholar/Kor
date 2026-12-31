@@ -5,9 +5,12 @@ Pads can come and go while the game runs. pyglet reads the hardware (XInput, Dir
 
 from __future__ import annotations
 
+import math
+
 BUTTONS = {"a": "a", "b": "b", "x": "x", "y": "y", "back": "back", "start": "start", "guide": "guide",
            "leftshoulder": "lb", "rightshoulder": "rb", "leftstick": "ls", "rightstick": "rs"}
 ON, OFF = 0.5, 0.35                                           # a stick or trigger becomes a key at ON, lets go at OFF
+MOVED = 0.12                                                  # a stick that moves this far is in use
 
 
 class Pads:
@@ -16,6 +19,7 @@ class Pads:
         self.pads = []                                        # connected controllers, the one used last at the end
         self.focus = True                                     # pads report even while another window is in front
         self.manager = self._pump = None
+        self._seen = {}                                       # where each stick was when it last counted as used
 
     # ── the hardware side ──
     def open(self, manager=None):
@@ -96,6 +100,12 @@ class Pads:
             return
         x, y, side = v[0], -v[1], "left" if name == "leftstick" else "right"
         self.inp.sticks[side] = (x, y)
+        # A stick that moves makes the pad the device in use, before it is far enough to be a key. Held still, it only
+        # trembles: that doesn't count, or prompts would flicker while the mouse is moved.
+        if math.dist(self._seen.get(side, (0.0, 0.0)), (x, y)) > MOVED:
+            self._seen[side] = x, y
+            if math.hypot(x, y) > self.inp.DEADZONE:
+                self.inp.device = "pad"
         for d, a in (("left", -x), ("right", x), ("up", -y), ("down", y)):
             self._analog(f"{side[0]}_{d}", a)
 

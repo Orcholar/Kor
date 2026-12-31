@@ -38,6 +38,7 @@ def launch(owner, kernel, dim, inputs, device):
     n = dim if isinstance(dim, int) else math.prod(dim)
     if not n:
         return                                              # nothing to do (wp.launch is a no-op too)
+    where = getattr(device or wp.get_device(), "alias", device)
     cmds = owner.__dict__.get("_cmds")
     if cmds is None:
         cmds = owner._cmds = {}
@@ -50,9 +51,10 @@ def launch(owner, kernel, dim, inputs, device):
         site = (id(cmds), kernel, line)                     # loop gets one per iteration: its params must survive
         occ = rec.occ.get(site, 0)                          # until the frame is submitted). Counted per owner: which
         rec.occ[site] = occ + 1                             # of them draw, and in what order, may change every frame
-        key = (kernel, line, occ)
+        key = (kernel, line, where, occ)
     else:
-        key = (kernel, line)
+        key = (kernel, line, where)                         # (a command belongs to its device: replayed on another, it
+                                                            # would read that one's addresses)
     ent = cmds.get(key)
     if ent is None:
         cmd = wp.launch(kernel, dim=dim, inputs=inputs, device=device, record_cmd=True)

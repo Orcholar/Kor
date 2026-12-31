@@ -96,6 +96,32 @@ def test_near_ridges_move_with_the_camera_and_far_ones_less(st):
     assert np.flatnonzero(buf(st, "albedo")[35, :, 1]).tolist() == [20]
 
 
+def test_land_and_actors_keep_step_at_any_camera(st):
+    """The kernel's 32-bit floats round 0.3 * camera differently: things slid by a pixel on the ground for a frame."""
+    line = np.zeros(4096)
+    line[::7], line[::11] = 5, 3
+    land, x = Land([Ridge(line, 20, (1, 1, 1), 0.3, grain=0)]), np.arange(W)
+    for c in np.concatenate([(np.arange(40) + 0.5) / 0.3 + d for d in (-1e-6, 0, 1e-6)]):
+        st.begin(camera=(c, 0), color=(0, 0, 0))
+        st.land(land)
+        top = (buf(st, "albedo")[..., 0] > 0).argmax(0)
+        assert (top == 20 - line[(x + st._cam(0.3)[0]) % 4096]).all(), c
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="needs a second device")
+def test_land_and_fires_can_go_from_one_device_to_another():
+    land, fires, shots = Land([Ridge([3.0, 4.0], 30, (0.2, 0.3, 0.2))]), Fires(), []
+    fires.add(20, 30)
+    for dev in ("cpu", "cuda:0", "cpu"):
+        s = Stage(W, H, dev)
+        s.begin()
+        s.sky(PLAIN)
+        s.land(land)
+        s.fires(fires)
+        shots.append(np.asarray(s.image()).astype(int))
+    assert np.abs(shots[0] - shots[1]).max() <= 2 and (shots[0] == shots[2]).all()
+
+
 def test_a_ridge_needs_heights(st):
     with pytest.raises(ValueError):
         st.land(Land([Ridge([], 40, (1, 1, 1))]))
