@@ -7,7 +7,7 @@ river costs no more than the shore: it is a canvas pixel that takes its surface 
 
 from __future__ import annotations
 
-from dataclasses import astuple, dataclass, fields
+from dataclasses import dataclass, fields
 
 import numpy as np
 import warp as wp
@@ -15,9 +15,11 @@ import warp as wp
 from .canvas import k_clear
 from .gbuffer import Surface, encode_srgb
 from .launch import launch
+from .util import mix
 from .wind import Wind, WindState, wind_at
 
 wp.set_module_options({"enable_backward": False})             # no gradients needed: compiles in half the time
+SUN_STEPS = 26                                               # ≈ 100 px
 LEVELS = 4                                                   # of bloom; the widest has pixels of 16 canvas pixels
 # Kernels count time in float32, which would stutter after days (or with t = time.time()). So t starts again every 22 hours,
 # unseen: the noise repeats after PERIOD bumps, and every rate in here that is multiplied by t brings DAY_LONG to a multiple
@@ -45,16 +47,10 @@ class Look:
     mist_low: float = 0.0                    # opacity of the banks that drift over the ground, 0 … 1
     mist_rise: float = 40.0                  # how high mist stands above the waterline (without water: the bottom)
     mist_color: tuple = (0.6, 0.65, 0.7)     # what it reflects; the light gives it its colour
+    sun: tuple = (0.0, 0.0, 0.0)             # light from one side: rims on what faces it, shadows behind what is solid, and
+    sun_from: tuple = (0.5, -0.86)           # shafts in the mist. sun_from: the way to it (x right, y down), length 1
 
-    @staticmethod
-    def mix(a, b, k):
-        """a … b for k = 0 … 1: dusk falling, a storm coming up."""
-        if k <= 0 or a is b:
-            return a
-        if k >= 1:
-            return b
-        return Look(*(tuple(p + (q - p) * k for p, q in zip(u, v)) if hasattr(u, "__len__") else u + (v - u) * k
-                      for u, v in zip(astuple(a), astuple(b))))
+    mix = staticmethod(mix)                  # mix(a, b, k): a … b for k = 0 … 1: dusk falling, a storm coming up
 
 
 @dataclass(frozen=True)
@@ -101,6 +97,8 @@ class GLook:
     mist_low: float
     mist_rise: float
     mist_color: wp.vec3
+    sun: wp.vec3
+    sun_from: wp.vec2
 
 
 @wp.struct
@@ -118,7 +116,7 @@ def _struct(cls, values):
     s = cls()
     for f in fields(values):
         v = getattr(values, f.name)
-        setattr(s, f.name, wp.vec3(*v) if hasattr(v, "__len__") else float(v))
+        setattr(s, f.name, (wp.vec2 if len(v) == 2 else wp.vec3)(*(float(c) for c in v)) if hasattr(v, "__len__") else float(v))
     return s
 
 
@@ -146,6 +144,38 @@ def _noise(x: float, y: float):
     return wp.lerp(wp.lerp(_hash(i, j), _hash(i + 1, j), u), wp.lerp(_hash(i, j1), _hash(i + 1, j1), u), v)
 
 
+# ── the sun ──
+@wp.kernel
+def k_sun(sun: wp.array2d(dtype=float), g: Surface, k: GLook):
+    """How much of the sun reaches each pixel, 0 … 1: a walk towards it through what is solid, in growing steps."""
+    y, x = wp.tid()
+    if k.sun[0] + k.sun[1] + k.sun[2] <= 0.0:
+        sun[y, x] = 0.0
+        return
+    depth = float(0.0)
+    far = float(1.0)
+    for i in range(SUN_STEPS):
+        step = 1.0 + 0.22 * float(i)
+        px = x + int(wp.floor(k.sun_from[0] * far + 0.5))
+        py = y + int(wp.floor(k.sun_from[1] * far + 0.5))
+        if py < 0 or py >= g.H or depth > 5.0:
+            break                                            # (beside the picture its last column goes on: a forest doesn't
+        depth = depth - wp.log(1.0 - wp.min(g.solid[py, wp.clamp(px, 0, g.W - 1)], 0.98)) * step     # end at the edge)
+        far = far + step
+    sun[y, x] = wp.exp(-depth)
+
+
+@wp.kernel
+def k_soften(out: wp.array2d(dtype=float), sun: wp.array2d(dtype=float), H: int, W: int):
+    """Edges of shadows one pixel soft: it takes the stripes out that whole steps leave between beams."""
+    y, x = wp.tid()
+    a = float(0.0)
+    for j in range(-1, 2):
+        for i in range(-1, 2):
+            a = a + sun[wp.clamp(y + j, 0, H - 1), wp.clamp(x + i, 0, W - 1)] * float((2 - wp.abs(i)) * (2 - wp.abs(j)))
+    out[y, x] = a / 16.0
+
+
 # ── one art pixel ──
 @wp.struct
 class Parts:
@@ -156,14 +186,15 @@ class Parts:
 
 @wp.func
 def _shade(g: Surface, flu: wp.array2d(dtype=wp.vec3), lx: wp.array2d(dtype=wp.vec3), ly: wp.array2d(dtype=wp.vec3),
-           k: GLook, wind: WindState, t: float, cam: wp.vec2, ground: float, y: int, x: int):
+           sun: wp.array2d(dtype=float), k: GLook, wind: WindState, t: float, cam: wp.vec2, ground: float, y: int, x: int):
     """The surface at (y, x) with the relief its normal gives it, its highlight, and the mist in front of it."""
     lit = g.lit[y, x]
     albedo = g.albedo[y, x]
-    light = k.ambient + flu[y, x]
+    beam = k.sun * sun[y, x]
+    light = k.ambient + flu[y, x] + beam
     n = g.normal[y, x]
-    dx = lx[y, x]
-    dy = ly[y, x]
+    dx = lx[y, x] + beam * k.sun_from[0]
+    dy = ly[y, x] + beam * k.sun_from[1]
     # relief as a factor on the smooth light, from −100 % to +100 %: so it stays smooth within an art pixel. (No light comes
     # more from one side than there is; held to that, or a dark pixel beside bright ones would flash)
     dn = dx * n[0] + dy * n[1]
@@ -240,15 +271,15 @@ def k_lamps(lamps: wp.array(dtype=wp.vec4), g: Surface, q: GWater):
 @wp.kernel
 def k_surface(gain: wp.array2d(dtype=wp.vec3), own: wp.array2d(dtype=wp.vec3), light: wp.array2d(dtype=wp.vec3),
               hot: wp.array2d(dtype=wp.vec3), g: Surface, flu: wp.array2d(dtype=wp.vec3), lx: wp.array2d(dtype=wp.vec3),
-              ly: wp.array2d(dtype=wp.vec3), lamps: wp.array(dtype=wp.vec4), k: GLook, q: GWater, wind: WindState, t: float,
+              ly: wp.array2d(dtype=wp.vec3), sun: wp.array2d(dtype=float), lamps: wp.array(dtype=wp.vec4), k: GLook, q: GWater, wind: WindState, t: float,
               cam: wp.vec2):
     y, x = wp.tid()
     line = int(wp.floor(q.y))
     ground = float(line)                                      # (also when the waterline is below the view)
     p = Parts()
     if y < line or g.far[y, x] < 0.0:
-        p = _shade(g, flu, lx, ly, k, wind, t, cam, ground, y, x)
-        L = k.ambient + flu[y, x]
+        p = _shade(g, flu, lx, ly, sun, k, wind, t, cam, ground, y, x)
+        L = k.ambient + flu[y, x] + k.sun * sun[y, x]
     else:
         row = float(y - line)
         # the surface lies flat: towards the viewer everything on it gets wider, taller and (with the camera) faster
@@ -271,8 +302,8 @@ def k_surface(gain: wp.array2d(dtype=wp.vec3), own: wp.array2d(dtype=wp.vec3), l
         sy = wp.min(sy, line - 1)
         top = wp.smoothstep(0.0, 28.0, float(sy))             # above the picture there is nothing to mirror
         sy = wp.max(sy, 0)
-        p = _shade(g, flu, lx, ly, k, wind, t, cam, ground, sy, sx)
-        L = k.ambient + flu[wp.max(my, 0), x]                 # without the ripple: light stays smooth
+        p = _shade(g, flu, lx, ly, sun, k, wind, t, cam, ground, sy, sx)
+        L = k.ambient + flu[wp.max(my, 0), x] + k.sun * sun[wp.max(my, 0), x]     # without the ripple: light stays smooth
         # seen flat (at the shore) water mirrors; seen from above (at your feet) one looks into it
         deep = wp.smoothstep(0.0, 1.0, row / 95.0)
         mirror = q.clarity * (0.94 - 0.46 * deep) * top
@@ -511,6 +542,7 @@ class Finish:
             p = self.levels[-1]
             self.levels.append(_Level((p.W + 1) // 2, (p.H + 1) // 2, self.dev))
         self.lamps = wp.zeros(W, dtype=wp.vec4, device=self.dev)
+        self.sun, self._beam = (wp.zeros((H, W), dtype=float, device=self.dev) for _ in range(2))
         self.no_hud = wp.zeros((H, W), dtype=wp.uint32, device=self.dev)
         self.calm = Wind(0.0, 0.0).state
         self.fade = 1.0                                       # 0: black, the overlay too (as Canvas.fade)
@@ -529,9 +561,11 @@ class Finish:
             self._water, self._gw = water, _struct(GWater, water or Water(self.H))
         W, H, dev, lv, li = self.W, self.H, self.dev, self.levels, self.light
         launch(self, k_lamps, dim=W, device=dev, inputs=[self.lamps, self.g.g, self._gw])
+        launch(self, k_sun, dim=(H, W), device=dev, inputs=[self._beam, self.g.g, self._gl])
+        launch(self, k_soften, dim=(H, W), device=dev, inputs=[self.sun, self._beam, H, W])
         launch(self, k_surface, dim=(H, W), device=dev,
-               inputs=[self.gain, self.own, self.smooth, lv[0].a, self.g.g, li.fluence, li.lx, li.ly, self.lamps, self._gl,
-                       self._gw, wind.state if wind is not None else self.calm, float(t) % DAY_LONG,
+               inputs=[self.gain, self.own, self.smooth, lv[0].a, self.g.g, li.fluence, li.lx, li.ly, self.sun, self.lamps,
+                       self._gl, self._gw, wind.state if wind is not None else self.calm, float(t) % DAY_LONG,
                        wp.vec2(float(camera[0]), float(camera[1]))])
         for big, small in zip(lv, lv[1:]):
             launch(small, k_down, dim=(small.H, small.W), device=dev, inputs=[small.a, big.a, big.H, big.W])

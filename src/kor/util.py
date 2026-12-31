@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import astuple
 
 import numpy as np
 
@@ -64,3 +65,13 @@ def value_noise2(rng, H, W, cells, octaves=4, rough=0.55):
         norm += amp
         amp *= rough
     return out / norm
+
+
+def mix(a, b, k):
+    """a … b for k = 0 … 1, for frozen dataclasses of numbers and tuples (Sky, Look)."""
+    if k <= 0 or a is b:
+        return a
+    if k >= 1:
+        return b
+    return type(a)(*(tuple(p + (q - p) * k for p, q in zip(u, v)) if hasattr(u, "__len__") else u + (v - u) * k
+                     for u, v in zip(astuple(a), astuple(b))))

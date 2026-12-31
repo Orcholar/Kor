@@ -37,6 +37,14 @@ def encode1(v: float):
     return 1.055 * wp.pow(v, 1.0 / 2.4) - 0.055
 
 
+@wp.func
+def to_linear1(v: float):
+    """to_linear() of one channel, in a kernel."""
+    if v <= 0.04045:
+        return wp.max(v, 0.0) / 12.92
+    return wp.pow((v + 0.055) / 1.055, 2.4)
+
+
 @wp.struct
 class Surface:
     """The buffers as one kernel argument."""

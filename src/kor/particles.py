@@ -2,7 +2,8 @@
 sent once per tick, in world coordinates: frames in between only pass another camera.
 
 Solid particles go through an id buffer (the newest slot wins a pixel), so the result doesn't depend on thread order.
-Glowing ones add light and belong after Canvas.light()."""
+Glowing ones add light and belong after Canvas.light(). On a Stage (a GBuffer), solid ones are lit like everything else and
+glowing ones light the scene."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import math
 import numpy as np
 import warp as wp
 
+from .gbuffer import Surface, put_surface, to_linear1
 from .launch import launch, upload
 from .util import F32
 
@@ -55,9 +57,28 @@ def k_glow(color: wp.array2d(dtype=wp.vec3), ids: wp.array2d(dtype=wp.int32), p:
         color[i, j] = color[i, j] + wp.vec3(p[k][3], p[k][4], p[k][5])
 
 
+@wp.kernel
+def k_solid_surface(g: Surface, ids: wp.array2d(dtype=wp.int32), p: wp.array(dtype=vec6), far: float):
+    i, j = wp.tid()
+    k = ids[i, j]
+    if k >= 0:
+        c = wp.vec3(to_linear1(p[k][3]), to_linear1(p[k][4]), to_linear1(p[k][5]))
+        put_surface(g, i, j, c, 1.0, 1.0, wp.vec2(0.0, 0.0), 0.0, wp.vec3(0.0, 0.0, 0.0), 0.0, far)
+
+
+@wp.kernel
+def k_glow_surface(g: Surface, ids: wp.array2d(dtype=wp.int32), p: wp.array(dtype=vec6), power: float):
+    i, j = wp.tid()
+    k = ids[i, j]
+    if k >= 0:
+        g.emit[i, j] = g.emit[i, j] + wp.vec3(to_linear1(p[k][3]), to_linear1(p[k][4]), to_linear1(p[k][5])) * power
+
+
 class Particles:
-    def __init__(self, capacity=2048, glow=False, seed=0):
-        self.cap, self.glow = capacity, glow
+    """far, power: on a Stage only: how deep in the mist they are, and how bright the glowing ones."""
+
+    def __init__(self, capacity=2048, glow=False, seed=0, far=0.0, power=2.0):
+        self.cap, self.glow, self.far, self.power = capacity, glow, far, power
         self.rng = np.random.default_rng(seed)
         self.rows = np.zeros((capacity, 6), F32)              # as the device wants them: x y size r g b
         self.pos, self.size, self.col = self.rows[:, :2], self.rows[:, 2], self.rows[:, 3:]
@@ -133,7 +154,11 @@ class Particles:
         dim, d = (canvas.H, canvas.W), canvas.dev
         launch(self, k_ids_clear, dim=dim, device=d, inputs=[self.ids])
         launch(self, k_ids, dim=self.cap, device=d, inputs=[self.ids, self.dev_p, n, cam, canvas.W, canvas.H])
-        if self.glow:
+        surface = getattr(canvas, "g", None)
+        if surface is not None:
+            launch(self, k_glow_surface if self.glow else k_solid_surface, dim=dim, device=d,
+                   inputs=[surface, self.ids, self.dev_p, float(self.power if self.glow else self.far)])
+        elif self.glow:
             launch(self, k_glow, dim=dim, device=d, inputs=[canvas.color, self.ids, self.dev_p])
         else:
             launch(self, k_solid, dim=dim, device=d, inputs=[canvas.color, canvas.mask, self.ids, self.dev_p])

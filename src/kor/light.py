@@ -757,6 +757,10 @@ class LightField:
         """Many at once: a numpy array of rows (x, y, radius, r, g, b)."""
         self._lamps.frombytes(np.asarray(rows, F32).reshape(-1, 6).tobytes())
 
+    def forget_lamps(self):
+        """Takes back the lamps added since the last solve()."""
+        self._lamps = array("f")
+
     def reset(self):
         """After a cut to another scene: forget the light that surfaces would throw back from the last frame."""
         for a in (self.fluence, self.lx, self.ly, self._last, self._faces):

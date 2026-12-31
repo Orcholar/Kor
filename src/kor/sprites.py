@@ -292,11 +292,14 @@ class SpriteBatch:
             n = self.capacity
         if self.inst is None:
             d = canvas.dev
-            self.tw, self.th = -(-canvas.W // TILE), -(-canvas.H // TILE)
+            self.tw = self.th = 0
             self.host = np.zeros((self.capacity, FIELDS), F32)
             self.inst = wp.zeros(self.capacity, dtype=vec20, device=d)
-            self.count = wp.zeros(self.tw * self.th, dtype=wp.int32, device=d)
-            self.items = wp.zeros((self.tw * self.th, PER_TILE), dtype=wp.int32, device=d)
+        tiles = -(-canvas.W // TILE), -(-canvas.H // TILE)
+        if (self.tw, self.th) != tiles:                      # (one batch may draw on canvases of several sizes)
+            self.tw, self.th = tiles
+            self.count = wp.zeros(self.tw * self.th, dtype=wp.int32, device=canvas.dev)
+            self.items = wp.zeros((self.tw * self.th, PER_TILE), dtype=wp.int32, device=canvas.dev)
         if not n:
             return
         self.host[:n] = self.rows
