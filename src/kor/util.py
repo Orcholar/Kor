@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from dataclasses import astuple
 
 import numpy as np
 
@@ -73,5 +72,6 @@ def mix(a, b, k):
         return a
     if k >= 1:
         return b
-    return type(a)(*(tuple(p + (q - p) * k for p, q in zip(u, v)) if hasattr(u, "__len__") else u + (v - u) * k
-                     for u, v in zip(astuple(a), astuple(b))))
+    pairs = ((getattr(a, n), getattr(b, n)) for n in a.__dataclass_fields__)     # (astuple() copies deeply: 20 times slower)
+    return type(a)(*(tuple([p + (q - p) * k for p, q in zip(u, v)]) if hasattr(u, "__len__") else u + (v - u) * k
+                     for u, v in pairs))

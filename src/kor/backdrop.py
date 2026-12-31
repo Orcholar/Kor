@@ -239,9 +239,9 @@ def k_fires(g: Surface, fires: wp.array(dtype=vec8), n: int, camera: wp.vec2, wi
                 m = wp.noise(s + wp.uint32(3), wp.vec2((fx - push * up) * 0.085, up * 0.062 - t * 1.15))
                 m = m + 0.5 * wp.noise(s + wp.uint32(4), wp.vec2(fx * 0.19, up * 0.14 - t * 1.9))
                 a = (1.0 - d * d) * (0.95 + 1.6 * m) * wp.min((q - 0.10) * 7.0, 1.0) * (1.0 - q)
-                a = wp.floor(wp.clamp(a, 0.0, 1.0) * 5.0 + 0.4) / 5.0 * 0.62 * f[5]
+                a = wp.floor(wp.clamp(a, 0.0, 1.0) * 5.0 + 0.4) / 5.0 * 0.75 * f[5]
                 if a > 0.0:
-                    put_surface(g, y, x, wp.vec3(0.32, 0.31, 0.32), a, 1.0, wp.vec2(d * 0.5, 0.2), 0.0, zero, 0.0, f[6])
+                    put_surface(g, y, x, wp.vec3(0.50, 0.48, 0.48), a, 1.0, wp.vec2(d * 0.5, 0.2), 0.0, zero, 0.0, f[6])
         v = up / h                                           # 0 at the base, 1 at the usual tip
         if v >= 1.3:
             continue

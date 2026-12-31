@@ -95,6 +95,7 @@ class Scene:
         self._forest(rng)
         self._camp(rng)
         self._life(rng)
+        self._mood()
         self.sparks = Particles(400, glow=True, seed=seed, power=3.0)
         self.flies = Particles(120, glow=True, seed=seed + 1, power=1.6)
         self.leaves = Particles(200, seed=seed + 2)
@@ -202,6 +203,7 @@ class Scene:
         self.stage.wind.update(dt)
         self.storm += min(max(self.storm_to - self.storm, -dt / 7), dt / 7)
         self.stage.wind.steady, self.stage.wind.gust = 0.13 + 0.42 * self.storm, 0.35 + 0.55 * self.storm
+        self._mood()
         self._me(dt, walk)
         self._deer(dt)
         self._night(dt)
@@ -219,6 +221,21 @@ class Scene:
             self.sparks.emit(1, FIRE_X, GROUND - 16, speed=(14, 34), angle=(-1.9 + push * .5, -1.2 + push * .5), life=(0.8, 2.4),
                              color=(1, .5, .16), gravity=-7, drag=0.5, spread=(3, 3))
         self.sparks.update(dt)
+
+    def _mood(self):
+        s = self.stage
+        s.look, self.sky = mood(self.hour)
+        s.water = WATER
+        if self.storm > 0:
+            bright = min(1.0, sum(self.sky.light) / 1.6)     # a storm at night is dark, too
+            wild = replace(STORM, saturation=0.84, ambient=tuple(a + (b - a) * bright for a, b in zip(s.look.ambient, STORM.ambient)))
+            s.look = mix(s.look, wild, self.storm * 0.85)
+            self.sky = replace(mix(self.sky, STORM_SKY, self.storm * 0.8 * bright),
+                               clouds=self.sky.clouds + (1.0 - self.sky.clouds) * self.storm,
+                               disc=(*self.sky.disc[:2], self.sky.disc[2] if self.storm < 0.35 else 0.0),
+                               disc_color=tuple(c * max(0.0, 1 - 2.8 * self.storm) for c in self.sky.disc_color),
+                               halo=self.sky.halo * max(0.0, 1 - 2.8 * self.storm))
+            s.water = replace(WATER, ripple=1.0 + 0.8 * self.storm)
 
     def mount(self):
         """Off the horse, or on again if it stands close."""
@@ -300,14 +317,8 @@ class Scene:
         s, t = self.stage, self.t - (1 - alpha) * self.dt
         camera = self.camera0 + (self.camera[0] - self.camera0) * alpha
         self.near.set(self.me, x=self.x0 + (self.x - self.x0) * alpha)
-        s.look, sky = mood(self.hour)
-        if self.storm > 0:
-            bright = min(1.0, sum(sky.light) / 1.6)
-            s.look, sky = mix(s.look, replace(STORM, ambient=tuple(c * (0.12 + 0.88 * bright) for c in STORM.ambient)), self.storm * 0.85), \
-                replace(mix(sky, STORM_SKY, self.storm * 0.8 * bright), clouds=sky.clouds + (1.0 - sky.clouds) * self.storm)
-        s.water = replace(WATER, ripple=1.0 + 0.8 * self.storm) if self.storm > 0 else WATER
         s.begin((camera, 0.0), t)
-        s.sky(sky)
+        s.sky(self.sky)
         s.land(self.hills)
         s.actors(self.birds, 0.1)
         for row, parallax in self.rows:
